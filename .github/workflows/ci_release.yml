@@ -1,0 +1,44 @@
+name: CI & Release — GEMAP SR1
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repositório
+        uses: actions/checkout@v4
+
+      - name: Instalar GDAL, Python e dependências científicas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gdal-bin python3-gdal python3-numpy python3-scipy python3-pytest
+
+      - name: Executar suíte automatizada pytest
+        run: |
+          pytest -v tests/test_gemap_sr1.py
+
+      - name: Validar metadados e gerar pacote .zip instalável
+        run: |
+          python3 scripts/build_zip.py
+
+      - name: Disponibilizar artefato .zip da execução
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemap-sr1-plugin-zip
+          path: dist/gemap_sr1_v*.zip
+
+      - name: Publicar Release oficial no GitHub (ao enviar tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/gemap_sr1_v*.zip
+          generate_release_notes: true

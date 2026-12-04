@@ -1,0 +1,45 @@
+cff-version: 1.2.0
+title: "GEMAP SR1 — Suíte de Fenotipagem Agrícola, Sensoriamento Remoto, Termografia DJI e Estatística para QGIS"
+message: "Se você utilizar o GEMAP SR1 em pesquisas, artigos, dissertações, teses ou relatórios técnicos, por favor cite este software conforme abaixo."
+type: software
+version: "0.23.0"
+date-released: "2026-12-04"
+license: "GPL-3.0-or-later"
+repository-code: "https://github.com/afcorreia/gemap"
+url: "https://github.com/afcorreia/gemap"
+abstract: >-
+  Complemento modular de Processing e interface gráfica para QGIS 3.34 LTR+ e QGIS 4.x (PyQt6/GDAL 4)
+  voltado à agricultura de precisão e fenotipagem agrícola de alto rendimento. Integra delimitação de
+  parcelas experimentais e talhões, inspeção pré-voo de qualidade (SRC, GSD, radiometria e nuvens SCL),
+  cálculo contextual de 13 índices espectrais (RGB, multiespectral VANT e Sentinel-2 Copernicus .SAFE/.zip
+  via GDAL VRT com compensação BOA -1000), detecção isolada de plantas daninhas, termografia infravermelha
+  DJI/CWSI, importação de índices prontos e análise estatística completa (ANOVA DIC/DBC + Tukey/Piepho,
+  análise de talhões sem ANOVA e séries temporais multi-datas com AACVV, exportando .xlsx, .PDF e .R).
+keywords:
+  - QGIS
+  - agricultura de precisão
+  - fenotipagem agrícola
+  - sensoriamento remoto
+  - índices espectrais
+  - Sentinel-2
+  - VANT
+  - termografia
+  - CWSI
+  - plantas daninhas
+  - estatística experimental
+  - Unioeste
+authors:
+  - given-names: "Arlindo Fabrício"
+    family-names: "Correia"
+    email: "arlindo.correia@unioeste.br"
+    affiliation: "Grupo de Estudos em Mecanização e Agricultura de Precisão (GEMAP) - Centro de Ciências Agrárias (CCA) - Universidade Estadual do Oeste do Paraná (Unioeste)"
+    orcid: "https://orcid.org/0000-0001-8020-5425"
+  # ---------------------------------------------------------------------------
+  # Para cadastrar novos integrantes / coautores da equipe GEMAP futuramente,
+  # basta descomentar e duplicar o bloco abaixo mantendo o mesmo recuo YAML:
+  # ---------------------------------------------------------------------------
+  # - given-names: "Nome do Coautor"
+  #   family-names: "Sobrenome"
+  #   email: "email@unioeste.br"
+  #   affiliation: "GEMAP - Centro de Ciências Agrárias (CCA) - Unioeste"
+  #   orcid: "https://orcid.org/0000-0000-0000-0000"

@@ -1,0 +1,177 @@
+# -*- coding: utf-8 -*-
+import os
+from xml.sax.saxutils import escape as _esc
+from qgis.PyQt.QtCore import QMarginsF
+from qgis.PyQt.QtGui import QTextDocument, QPageSize, QPageLayout
+from qgis.PyQt.QtPrintSupport import QPrinter
+from qgis.PyQt.QtWidgets import (
+    QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel,
+    QLineEdit, QTextEdit, QPushButton, QFrame, QFileDialog, QMessageBox
+)
+from .qt_compat import print_document
+
+
+class PdfReportMetadataDialog(QDialog):
+    """Diálogo para preenchimento dos metadados descritivos antes de exportar o relatório em PDF."""
+
+    def __init__(self, default_title="", default_dir="", default_filename="Relatorio_Estatistico.pdf", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Exportar Relatório Estatístico em PDF — Metadados do Estudo")
+        self.resize(560, 470)
+        self.out_pdf_path = os.path.join(default_dir or os.getcwd(), default_filename)
+        self.metadata = {}
+        self._build_ui(default_title)
+
+    def _build_ui(self, default_title):
+        lay = QVBoxLayout(self)
+
+        hdr = QFrame()
+        hdr.setStyleSheet(
+            "QFrame { background-color: #373A68; border-bottom: 3px solid #B0284B; "
+            "border-radius: 6px; padding: 8px; }"
+        )
+        hlay = QVBoxLayout(hdr)
+        t1 = QLabel("Configuração do Relatório em PDF — GEMAP SR1")
+        t1.setStyleSheet("color: #FFFFFF; font-weight: bold; font-size: 11pt;")
+        t2 = QLabel("Preencha as informações do estudo para compor o cabeçalho técnico do PDF")
+        t2.setStyleSheet("color: #DCE1F9; font-size: 8.5pt;")
+        hlay.addWidget(t1)
+        hlay.addWidget(t2)
+        lay.addWidget(hdr)
+
+        form = QFormLayout()
+        form.setSpacing(6)
+
+        self.txt_projeto = QLineEdit()
+        self.txt_projeto.setPlaceholderText("Ex.: Fenotipagem por VANT e Sensoriamento Remoto em Culturas Agrícolas")
+        self.txt_projeto.setText(default_title)
+        form.addRow("Projeto:", self.txt_projeto)
+
+        self.txt_local = QLineEdit()
+        self.txt_local.setPlaceholderText("Ex.: Marechal Cândido Rondon — PR (Área Experimental / Fazenda)")
+        form.addRow("Local:", self.txt_local)
+
+        self.txt_terreno = QLineEdit()
+        self.txt_terreno.setPlaceholderText("Ex.: Latossolo Vermelho eutroférrico, relevo suave ondulado, sistema plantio direto")
+        form.addRow("Terreno / Solo:", self.txt_terreno)
+
+        self.txt_cultivo = QLineEdit()
+        self.txt_cultivo.setPlaceholderText("Ex.: Soja (Glycine max) — Cultivar / Estádio fenológico")
+        form.addRow("Cultivo:", self.txt_cultivo)
+
+        self.txt_resp = QLineEdit()
+        self.txt_resp.setPlaceholderText("Ex.: Prof. Dr. Arlindo Fabrício Corrêia — GEMAP / CCA / Unioeste")
+        form.addRow("Responsável / Instituição:", self.txt_resp)
+
+        self.txt_pesquisa = QTextEdit()
+        self.txt_pesquisa.setMaximumHeight(85)
+        self.txt_pesquisa.setPlaceholderText(
+            "Descreva os objetivos da pesquisa, delineamento ou critério de amostragem, sensor/voo e observações técnicas..."
+        )
+        form.addRow("Pesquisa / Observações:", self.txt_pesquisa)
+
+        lay.addLayout(form)
+
+        row_file = QHBoxLayout()
+        row_file.addWidget(QLabel("Arquivo PDF:"))
+        self.txt_out_path = QLineEdit(self.out_pdf_path)
+        btn_browse = QPushButton("Escolher...")
+        btn_browse.clicked.connect(self._choose_file)
+        row_file.addWidget(self.txt_out_path, 1)
+        row_file.addWidget(btn_browse)
+        lay.addLayout(row_file)
+
+        btn_row = QHBoxLayout()
+        btn_cancel = QPushButton("Cancelar")
+        btn_cancel.clicked.connect(self.reject)
+        btn_export = QPushButton("Gerar PDF")
+        btn_export.setStyleSheet(
+            "QPushButton { background-color: #157006; color: #FFFFFF; font-weight: bold; "
+            "border-radius: 4px; padding: 6px 14px; }"
+        )
+        btn_export.clicked.connect(self._on_accept)
+        btn_row.addStretch()
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_export)
+        lay.addLayout(btn_row)
+
+    def _choose_file(self):
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Salvar Relatório Estatístico em PDF",
+            self.txt_out_path.text().strip() or self.out_pdf_path,
+            "Arquivo PDF (*.pdf)",
+        )
+        if chosen:
+            if not chosen.lower().endswith(".pdf"):
+                chosen += ".pdf"
+            self.txt_out_path.setText(chosen)
+
+    def _on_accept(self):
+        p_out = self.txt_out_path.text().strip()
+        if not p_out:
+            QMessageBox.warning(self, "GEMAP SR1", "Informe um caminho válido para salvar o PDF.")
+            return
+        if not p_out.lower().endswith(".pdf"):
+            p_out += ".pdf"
+        self.out_pdf_path = p_out
+        self.metadata = {
+            "projeto": self.txt_projeto.text().strip(),
+            "local": self.txt_local.text().strip(),
+            "terreno": self.txt_terreno.text().strip(),
+            "cultivo": self.txt_cultivo.text().strip(),
+            "responsavel": self.txt_resp.text().strip(),
+            "pesquisa": self.txt_pesquisa.toPlainText().strip(),
+        }
+        self.accept()
+
+
+def export_html_to_pdf(html_body, pdf_path):
+    """Renderiza HTML estruturado em arquivo PDF usando QTextDocument e QPrinter."""
+    out_dir = os.path.dirname(pdf_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+    printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+    printer.setOutputFileName(pdf_path)
+    try:
+        printer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
+        printer.setPageOrientation(QPageLayout.Orientation.Portrait)
+        printer.setPageMargins(QMarginsF(14, 14, 14, 14), QPageLayout.Unit.Millimeter)
+    except Exception:
+        pass
+
+    doc = QTextDocument()
+    doc.setHtml(html_body)
+    print_document(doc, printer)
+    return os.path.exists(pdf_path)
+
+
+def build_metadata_html_block(meta):
+    pesq_raw = meta.get("pesquisa", "")
+    pesq_html = "<br>".join(_esc(ln) for ln in pesq_raw.splitlines())
+    rows_cfg = [
+        ("Projeto", _esc(meta.get("projeto", ""))),
+        ("Local", _esc(meta.get("local", ""))),
+        ("Terreno / Solo", _esc(meta.get("terreno", ""))),
+        ("Cultivo", _esc(meta.get("cultivo", ""))),
+        ("Responsável / Instituição", _esc(meta.get("responsavel", ""))),
+        ("Pesquisa / Observações", pesq_html),
+    ]
+    rows_html = []
+    for lbl, val in rows_cfg:
+        if val:
+            rows_html.append(
+                f'<tr><td style="padding:4px 8px; font-weight:bold; color:#373A68; width:28%; border:1px solid #CFD8DC;">{_esc(lbl)}</td>'
+                f'<td style="padding:4px 8px; border:1px solid #CFD8DC;">{val}</td></tr>'
+            )
+    if not rows_html:
+        rows_html.append(
+            '<tr><td style="padding:4px 8px; color:#666; border:1px solid #CFD8DC;"><i>Sem metadados adicionais informados.</i></td></tr>'
+        )
+    return (
+        '<table cellspacing="0" cellpadding="4" style="width:100%; border-collapse:collapse; margin-bottom:12px; font-size:9pt;">'
+        + "".join(rows_html)
+        + "</table>"
+    )

@@ -1,0 +1,1211 @@
+# -*- coding: utf-8 -*-
+import datetime as _dt
+import math
+import os
+import re as _re
+import numpy as np
+from osgeo import gdal, ogr, osr
+
+from .band_stacker import (
+    build_aligned_multiband_vrt,
+    compute_roi_bounds_in_raster_crs,
+    discover_bands_in_source,
+    read_scl_valid_mask,
+)
+from .exporters import write_native_xlsx
+from .qt_compat import (
+    cleanup_temp_workspace,
+    create_vector_writer,
+    make_qgs_field,
+    make_temp_workspace,
+    set_interpolated_color_ramp,
+)
+
+try:
+    import processing
+    from qgis.core import (
+        QgsApplication as _QgsApp,
+        QgsColorRampShader,
+        QgsFeature,
+        QgsFields,
+        QgsGradientColorRamp,
+        QgsGradientStop,
+        QgsProcessingException,
+        QgsRasterLayer,
+        QgsRasterShader,
+        QgsSingleBandPseudoColorRenderer,
+    )
+    from qgis.PyQt.QtGui import QColor
+    HAS_QGIS_ENV = True
+except ImportError:
+    processing = None
+    _QgsApp = None
+    HAS_QGIS_ENV = False
+
+    class QgsProcessingException(Exception):
+        pass
+
+try:
+    from scipy.ndimage import median_filter as sp_med, label as sp_label
+    HAS_SCIPY = True
+except ImportError:
+    HAS_SCIPY = False
+
+
+ALL_INDICES_LIST = [
+    "NGRDI",
+    "VARI",
+    "GLI",
+    "EXG",
+    "EXGR",
+    "BI",
+    "NDVI",
+    "GNDVI",
+    "NDRE",
+    "OSAVI",
+    "SAVI",
+    "MSAVI",
+    "CIRE",
+]
+
+# Configuração agronômica efetiva por perfil de cultura (1..6)
+AGRONOMIC_PROFILES = {
+    1: {
+        "name": "Soja / Feijão: Estádios Iniciais (V2–V5)",
+        "rgb_indices": ["EXGR", "GLI"],
+        "ms_indices": ["OSAVI", "GNDVI"],
+        "remove_soil": True,
+        "rgb_mask": "EXGR",
+        "ms_mask": "OSAVI",
+        "filter_mode": 0,
+        "median_kernel": 3,
+        "sieve_pixels": 25,
+    },
+    2: {
+        "name": "Soja / Feijão: Dossel Fechado (R1–R5)",
+        "rgb_indices": ["VARI", "NGRDI", "EXGR"],
+        "ms_indices": ["NDVI", "GNDVI", "NDRE"],
+        "remove_soil": False,
+        "rgb_mask": "EXGR",
+        "ms_mask": "OSAVI",
+        "filter_mode": 0,
+        "median_kernel": 3,
+        "sieve_pixels": 25,
+    },
+    3: {
+        "name": "Milho / Sorgo: Vigor e Nitrogênio (V4–VT)",
+        "rgb_indices": ["GLI", "EXGR", "VARI"],
+        "ms_indices": ["NDRE", "CIRE", "GNDVI", "OSAVI"],
+        "remove_soil": True,
+        "rgb_mask": "EXGR",
+        "ms_mask": "OSAVI",
+        "filter_mode": 0,
+        "median_kernel": 3,
+        "sieve_pixels": 25,
+    },
+    4: {
+        "name": "Trigo / Aveia / Cevada / Cana-de-Açúcar",
+        "rgb_indices": ["EXGR", "NGRDI", "VARI"],
+        "ms_indices": ["NDVI", "OSAVI", "NDRE"],
+        "remove_soil": False,
+        "rgb_mask": "EXGR",
+        "ms_mask": "OSAVI",
+        "filter_mode": 0,
+        "median_kernel": 3,
+        "sieve_pixels": 25,
+    },
+    5: {
+        "name": "Satélite Sentinel-2",
+        "sensor_override": 2,
+        "rgb_indices": ["EXGR", "NGRDI"],
+        "ms_indices": ["OSAVI", "NDVI", "GNDVI", "NDRE"],
+        "remove_soil": False,
+        "rgb_mask": "EXGR",
+        "ms_mask": "OSAVI",
+        "filter_mode": 3,
+        "median_kernel": 3,
+        "sieve_pixels": 2,
+    },
+    6: {
+        "name": "Mandioca: Brotação, Falhas e Dossel",
+        "rgb_indices": ["EXGR", "GLI", "EXG"],
+        "ms_indices": ["OSAVI", "SAVI", "NDVI"],
+        "remove_soil": True,
+        "rgb_mask": "EXGR",
+        "ms_mask": "OSAVI",
+        "filter_mode": 0,
+        "median_kernel": 3,
+        "sieve_pixels": 15,
+    },
+}
+
+
+def resolve_agronomic_profile_defaults(profile_code, sensor_preset):
+    """Retorna dicionário de configuração agronômica para o perfil e sensor informados."""
+    cfg = AGRONOMIC_PROFILES.get(int(profile_code))
+    eff_sensor = int(cfg["sensor_override"]) if (cfg and "sensor_override" in cfg) else int(sensor_preset)
+    is_ms = eff_sensor in (1, 2, 3)
+
+    if not cfg:
+        return {
+            "sensor_preset": eff_sensor,
+            "indices": ["OSAVI"] if is_ms else ["EXGR"],
+            "remove_soil": not is_ms,
+            "mask_index_name": "OSAVI" if is_ms else "EXGR",
+            "filter_mode": 3 if eff_sensor == 2 else 0,
+            "median_kernel": 3,
+            "sieve_pixels": 2 if eff_sensor == 2 else 25,
+        }
+
+    mask_nm = cfg["ms_mask"] if is_ms else cfg["rgb_mask"]
+    return {
+        "sensor_preset": eff_sensor,
+        "indices": list(cfg["ms_indices"] if is_ms else cfg["rgb_indices"]),
+        "remove_soil": bool(cfg["remove_soil"]),
+        "mask_index_name": mask_nm,
+        "filter_mode": 3 if eff_sensor == 2 else int(cfg["filter_mode"]),
+        "median_kernel": int(cfg["median_kernel"]),
+        "sieve_pixels": 2 if eff_sensor == 2 else int(cfg["sieve_pixels"]),
+    }
+
+
+def normalize_img_date_ddmmaa(raw_str=None):
+    """Normaliza data para o padrão DDMMAA (6 dígitos). Se vazia, usa a data atual."""
+    if raw_str:
+        digits = "".join(ch for ch in str(raw_str) if ch.isdigit())
+        if len(digits) == 6:
+            return digits
+        if len(digits) == 8:
+            if int(digits[:2]) <= 31 and int(digits[2:4]) <= 12:
+                return digits[:4] + digits[6:8]
+            if int(digits[:4]) >= 1900:
+                return digits[6:8] + digits[4:6] + digits[2:4]
+    return _dt.date.today().strftime("%d%m%y")
+
+
+def _gdal_open_safe(path):
+    """Abre dataset GDAL de forma compatível com GDAL 3.x (retorna None) e GDAL 4.x (UseExceptions)."""
+    try:
+        return gdal.Open(path)
+    except Exception:
+        return None
+
+
+def clip_raster_by_mask_safe(raster_input, mask_gpkg, out_tif, context, feedback):
+    """Recorta raster por máscara usando gdal:cliprasterbymasklayer com fallback via gdal.Warp."""
+    safe_remove_file(out_tif)
+    alg = _QgsApp.processingRegistry().algorithmById("gdal:cliprasterbymasklayer") if _QgsApp else None
+    if alg is not None and processing is not None:
+        clip_res = processing.run(
+            "gdal:cliprasterbymasklayer",
+            {
+                "INPUT": raster_input,
+                "MASK": mask_gpkg,
+                "NODATA": None,
+                "ALPHA_BAND": True,
+                "CROP_TO_CUTLINE": True,
+                "KEEP_RESOLUTION": True,
+                "OUTPUT": out_tif,
+            },
+            context=context,
+            feedback=feedback,
+        )
+        return clip_res["OUTPUT"]
+
+    if feedback:
+        feedback.pushWarning(
+            "Algoritmo 'gdal:cliprasterbymasklayer' indisponível no Processing; usando recorte direto via GDAL Warp."
+        )
+    if HAS_QGIS_ENV and isinstance(raster_input, QgsRasterLayer):
+        src_uri = raster_input.dataProvider().dataSourceUri().split("|")[0]
+    else:
+        src_uri = str(raster_input).split("|")[0]
+
+    src_ds = _gdal_open_safe(src_uri)
+    if src_ds is None:
+        raise QgsProcessingException("Não foi possível abrir o raster de origem para recorte.")
+    px_w = abs(src_ds.GetGeoTransform()[1]) if src_ds.GetGeoTransform() else None
+    px_h = abs(src_ds.GetGeoTransform()[5]) if src_ds.GetGeoTransform() else None
+    src_ds = None
+
+    warp_kwargs = {
+        "format": "GTiff",
+        "cutlineDSName": mask_gpkg,
+        "cropToCutline": True,
+        "dstAlpha": True,
+        "creationOptions": ["COMPRESS=LZW"],
+    }
+    if px_w and px_h:
+        warp_kwargs["xRes"] = px_w
+        warp_kwargs["yRes"] = px_h
+
+    w_ds = gdal.Warp(out_tif, src_uri, **warp_kwargs)
+    if w_ds is None:
+        raise QgsProcessingException("Falha no recorte via GDAL Warp.")
+    w_ds.FlushCache()
+    w_ds = None
+    return out_tif
+
+
+def safe_remove_file(path):
+    if not path or not os.path.exists(path):
+        return
+    try:
+        drv = ogr.GetDriverByName("GPKG")
+        if drv and path.lower().endswith(".gpkg"):
+            drv.DeleteDataSource(path)
+    except Exception:
+        pass
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
+def apply_raster_qml_style(rlayer, vmin, vmax, invert=False, trigger_repaint=True):
+    """Aplica rampa RdYlGn (ou RdYlGn invertida para Termal/CWSI) em camada raster."""
+    if not HAS_QGIS_ENV or not rlayer or not rlayer.isValid():
+        return
+    lo, hi = float(vmin), float(vmax)
+    if abs(hi - lo) < 1e-6:
+        hi = lo + 1.0
+
+    sh = QgsRasterShader()
+    rmp = QgsColorRampShader()
+    set_interpolated_color_ramp(rmp)
+
+    palette_hex = ["#d7191c", "#fdae61", "#ffffc0", "#a6d96a", "#1a9641"]
+    if invert:
+        palette_hex = list(reversed(palette_hex))
+
+    stops_cfg = list(zip((0.00, 0.25, 0.50, 0.75, 1.00), palette_hex))
+    items = [
+        QgsColorRampShader.ColorRampItem(lo + frac * (hi - lo), QColor(hex_c), f"{lo + frac * (hi - lo):.3f}")
+        for frac, hex_c in stops_cfg
+    ]
+    rmp.setColorRampItemList(items)
+
+    grad_stops = [
+        QgsGradientStop(0.25, QColor(palette_hex[1])),
+        QgsGradientStop(0.50, QColor(palette_hex[2])),
+        QgsGradientStop(0.75, QColor(palette_hex[3])),
+    ]
+    rmp.setSourceColorRamp(
+        QgsGradientColorRamp(QColor(palette_hex[0]), QColor(palette_hex[4]), False, grad_stops)
+    )
+    sh.setRasterShaderFunction(rmp)
+
+    rnd = QgsSingleBandPseudoColorRenderer(rlayer.dataProvider(), 1, sh)
+    rnd.setClassificationMin(lo)
+    rnd.setClassificationMax(hi)
+    rlayer.setRenderer(rnd)
+    if trigger_repaint:
+        rlayer.triggerRepaint()
+
+
+def save_rdylgn_qml(tif_path, vmin, vmax, invert=False):
+    if not HAS_QGIS_ENV:
+        return
+    rl = QgsRasterLayer(tif_path, "r_tmp")
+    if not rl.isValid():
+        return
+    apply_raster_qml_style(rl, vmin, vmax, invert=invert, trigger_repaint=False)
+    qml = os.path.splitext(tif_path)[0] + ".qml"
+    rl.saveNamedStyle(qml)
+
+
+def otsu_thr(arr):
+    v = arr[np.isfinite(arr)]
+    if v.size == 0:
+        return 0.0
+    p1, p99 = np.percentile(v, [1, 99])
+    v = np.clip(v, p1, p99)
+    h, ed = np.histogram(v, bins=256)
+    ct = (ed[:-1] + ed[1:]) / 2.0
+    w1 = np.cumsum(h)
+    w2 = np.cumsum(h[::-1])[::-1]
+    m1 = np.cumsum(h * ct) / np.where(w1 > 0, w1, 1)
+    m2 = (np.cumsum((h * ct)[::-1]) / np.where(w2 > 0, w2, 1))[::-1]
+    v12 = w1[:-1] * w2[1:] * (m1[:-1] - m2[1:]) ** 2
+    return float(ct[np.argmax(v12)])
+
+
+def med_flt(arr, k=3):
+    if k <= 1:
+        return arr
+    if k % 2 == 0:
+        k += 1
+    nans = ~np.isfinite(arr)
+    if np.all(nans):
+        return arr
+    fld = np.where(nans, float(np.nanmedian(arr)), arr)
+    if HAS_SCIPY:
+        out = sp_med(fld, size=k, mode="nearest")
+    else:
+        p = k // 2
+        pad = np.pad(fld, p, mode="edge")
+        H, W = arr.shape
+        vws = [pad[r:r + H, c:c + W] for r in range(k) for c in range(k)]
+        out = np.median(np.stack(vws, 0), 0)
+    return np.where(nans, np.nan, out).astype(np.float32)
+
+
+def calc_idx(name, R, G, B, NIR=None, RE=None):
+    e = 1e-7
+    idx = name.upper().strip()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if idx == "NGRDI":
+            if G is None or R is None:
+                raise QgsProcessingException("NGRDI requer bandas R e G.")
+            return (G - R) / (G + R + e)
+        if idx == "VARI":
+            if G is None or R is None or B is None:
+                raise QgsProcessingException("VARI requer bandas R, G e B.")
+            return (G - R) / (G + R - B + e)
+        if idx == "GLI":
+            if G is None or R is None or B is None:
+                raise QgsProcessingException("GLI requer bandas R, G e B.")
+            return (2.0 * G - R - B) / (2.0 * G + R + B + e)
+        if idx == "EXG":
+            if G is None or R is None or B is None:
+                raise QgsProcessingException("EXG requer bandas R, G e B.")
+            return (2.0 * G - R - B) / (R + G + B + e)
+        if idx == "EXGR":
+            if G is None or R is None or B is None:
+                raise QgsProcessingException("EXGR requer bandas R, G e B.")
+            s = R + G + B + e
+            exg = (2.0 * G - R - B) / s
+            exr = (1.4 * R - G) / s
+            return exg - exr
+        if idx == "BI":
+            if G is None or R is None or B is None:
+                raise QgsProcessingException("BI requer bandas R, G e B.")
+            return np.sqrt((R ** 2 + G ** 2 + B ** 2) / 3.0)
+        if idx == "NDVI":
+            if NIR is None or R is None:
+                raise QgsProcessingException("NDVI requer bandas R e NIR.")
+            return (NIR - R) / (NIR + R + e)
+        if idx == "GNDVI":
+            if NIR is None or G is None:
+                raise QgsProcessingException("GNDVI requer bandas G e NIR.")
+            return (NIR - G) / (NIR + G + e)
+        if idx == "NDRE":
+            if NIR is None or RE is None:
+                raise QgsProcessingException("NDRE requer bandas NIR e RedEdge.")
+            return (NIR - RE) / (NIR + RE + e)
+        if idx == "CIRE":
+            if NIR is None or RE is None:
+                raise QgsProcessingException("CIRE requer bandas NIR e RedEdge.")
+            return (NIR / (RE + e)) - 1.0
+        if idx == "OSAVI":
+            if NIR is None or R is None:
+                raise QgsProcessingException("OSAVI requer bandas R e NIR.")
+            return (1.16 * (NIR - R)) / (NIR + R + 0.16 + e)
+        if idx == "SAVI":
+            if NIR is None or R is None:
+                raise QgsProcessingException("SAVI requer bandas R e NIR.")
+            return ((NIR - R) / (NIR + R + 0.5 + e)) * 1.5
+        if idx == "MSAVI":
+            if NIR is None or R is None:
+                raise QgsProcessingException("MSAVI requer bandas R e NIR.")
+            t = np.maximum(0.0, (2.0 * NIR + 1.0) ** 2 - 8.0 * (NIR - R))
+            return (2.0 * NIR + 1.0 - np.sqrt(t)) / 2.0
+        raise QgsProcessingException(f"Índice inválido: {idx}")
+
+
+_INT_GDAL_TYPES = (
+    gdal.GDT_Byte,
+    gdal.GDT_UInt16,
+    gdal.GDT_Int16,
+    gdal.GDT_UInt32,
+    gdal.GDT_Int32,
+)
+
+
+def normalize_raw_bands(
+    raw_bands,
+    band_dtypes,
+    sensor_preset=0,
+    has_alpha_mask=False,
+    boa_offset=0.0,
+    boa_offset_mode=0,
+):
+    """Normaliza bandas de forma consistente em nível de sensor (fator único entre bandas),
+    suportando compensação BOA_ADD_OFFSET (-1000 DN) para Sentinel-2 PB 04.00+."""
+    present_keys = [k for k, arr in raw_bands.items() if arr is not None]
+    if not present_keys:
+        return dict(raw_bands), 1.0
+
+    out = {k: (arr.astype(np.float32, copy=True) if arr is not None else None) for k, arr in raw_bands.items()}
+
+    # Quando não há banda alfa, mascara apenas pixels onde TODAS as bandas carregadas valem simultaneamente 0 (borda do ortomosaico)
+    if not has_alpha_mask:
+        all_zero = np.ones(out[present_keys[0]].shape, dtype=bool)
+        for k in present_keys:
+            all_zero &= (out[k] == 0.0)
+        if np.any(all_zero):
+            for k in present_keys:
+                out[k] = np.where(all_zero, np.nan, out[k])
+
+    int_keys = [k for k in present_keys if band_dtypes.get(k) in _INT_GDAL_TYPES]
+    if not int_keys:
+        return out, 1.0
+
+    max_vals = []
+    p999_vals = []
+    pos_p05_vals = []
+    for k in int_keys:
+        finite_v = out[k][np.isfinite(out[k])]
+        if finite_v.size > 0:
+            max_vals.append(float(np.max(finite_v)))
+            p999_vals.append(float(np.percentile(finite_v, 99.9)))
+            pos_v = finite_v[finite_v > 0.0]
+            if pos_v.size > 0:
+                pos_p05_vals.append(float(np.percentile(pos_v, 0.5)))
+
+    if not max_vals:
+        return out, 1.0
+
+    global_max = max(max_vals)
+    global_p999 = max(p999_vals)
+    all_byte = all(band_dtypes.get(k) == gdal.GDT_Byte for k in int_keys)
+    all_u16 = all(band_dtypes.get(k) == gdal.GDT_UInt16 for k in int_keys)
+
+    # Resolve offset radiométrico BOA Sentinel-2 (-1000 DN em Processing Baseline 04.00+)
+    # Nunca aplica offset BOA em sensores de drone (sensor_preset != 2), exceto se forçado explicitamente (boa_offset_mode == 1)
+    eff_boa = 0.0
+    if int(boa_offset_mode) == 1 and not all_byte:
+        eff_boa = -1000.0
+    elif int(boa_offset_mode) == 2:
+        eff_boa = 0.0
+    elif int(sensor_preset) == 2 and not all_byte:
+        if float(boa_offset) != 0.0:
+            eff_boa = float(boa_offset)
+        elif all_u16 and pos_p05_vals:
+            min_p05 = min(pos_p05_vals)
+            if 850.0 <= min_p05 <= 2500.0 and global_max > 1200.0:
+                eff_boa = -1000.0
+
+    if eff_boa < 0.0:
+        for k in int_keys:
+            # No Sentinel-2 UInt16, DN == 0 é NoData de borda; mascara ANTES de aplicar -1000
+            a_k = np.where(out[k] == 0.0, np.nan, out[k])
+            # Limita piso pós-offset em 1.0 DN (0.0001 de reflectância) evitando divisão por zero (NIR + R ≈ 0)
+            out[k] = np.where(np.isfinite(a_k), np.maximum(1.0, a_k + eff_boa), np.nan)
+
+    if int(sensor_preset) == 2:
+        if all_byte and global_max <= 255.0 and global_max > 1.5:
+            shared_scale = 255.0
+        elif global_max > 1.5:
+            shared_scale = 10000.0
+        else:
+            shared_scale = 1.0
+    elif all_byte:
+        shared_scale = 255.0 if global_max > 1.5 else 1.0
+    elif global_p999 > 10500.0 or global_max > 15000.0:
+        shared_scale = 65535.0
+    elif global_max > 255.0:
+        shared_scale = 10000.0
+    elif global_max > 1.5:
+        shared_scale = 255.0
+    else:
+        shared_scale = 1.0
+
+    if shared_scale > 1.0:
+        for k in int_keys:
+            out[k] = out[k] / shared_scale
+
+    return out, shared_scale
+
+
+def resolve_sensor_band_mapping(pr, in_r=-1, in_g=-1, in_b=-1, in_nir=-1, in_re=-1):
+    preset_map = {
+        0: (1, 2, 3, 0, 0),
+        1: (1, 2, 0, 3, 4),
+        2: (4, 3, 2, 8, 9),
+        3: (3, 2, 1, 7, 5),
+        4: (1, 2, 3, 0, 0),
+    }
+    def_r, def_g, def_b, def_nir, def_re = preset_map.get(int(pr), (1, 2, 3, 0, 0))
+    return (
+        in_r if in_r >= 0 else def_r,
+        in_g if in_g >= 0 else def_g,
+        in_b if in_b >= 0 else def_b,
+        in_nir if in_nir >= 0 else def_nir,
+        in_re if in_re >= 0 else def_re,
+    )
+
+
+def prepare_clipped_raster_and_bands(
+    rl,
+    sl,
+    pr,
+    in_r,
+    in_g,
+    in_b,
+    in_nir,
+    in_re,
+    out_dir,
+    context,
+    feedback,
+    bands_source_path=None,
+    boa_offset_mode=0,
+    apply_scl_mask=True,
+):
+    br, bg, bb, bnir, bre = resolve_sensor_band_mapping(pr, in_r, in_g, in_b, in_nir, in_re)
+
+    tmp_ws = make_temp_workspace("gemap_sr1_clip_")
+    ctmp = os.path.join(tmp_ws, "clip.tif")
+    tmp_mask_gpkg = os.path.join(tmp_ws, "mask.gpkg")
+    ds = None
+    scl_vrt_path = None
+    boa_xml_offset = 0.0
+    eff_pr = int(pr)
+
+    try:
+        if bands_source_path and str(bands_source_path).strip():
+            discovered = discover_bands_in_source(bands_source_path)
+            if discovered.get("is_sentinel2"):
+                eff_pr = 2
+            if discovered.get("boa_offset_xml") is not None:
+                boa_xml_offset = float(discovered["boa_offset_xml"])
+
+            roi_bounds_ref = None
+            if sl is not None and sl.isValid() and sl.featureCount() > 0:
+                ref_p = next((p for p in discovered["bands"].values() if p), None)
+                d_ref = _gdal_open_safe(ref_p) if ref_p else None
+                if d_ref is not None:
+                    ref_wkt = d_ref.GetProjection()
+                    d_ref = None
+                    ext_s = sl.extent()
+                    v_bbox = (ext_s.xMinimum(), ext_s.yMinimum(), ext_s.xMaximum(), ext_s.yMaximum())
+                    v_wkt = sl.crs().toWkt() if sl.crs().isValid() else ""
+                    roi_bounds_ref = compute_roi_bounds_in_raster_crs(v_bbox, v_wkt, ref_wkt, margin_m=30.0)
+
+            vrt_path, slot_map, scl_vrt_path = build_aligned_multiband_vrt(
+                discovered, tmp_ws, roi_bounds_ref=roi_bounds_ref
+            )
+            br = slot_map.get("R", 0)
+            bg = slot_map.get("G", 0)
+            bb = slot_map.get("B", 0)
+            bnir = slot_map.get("NIR", 0)
+            bre = slot_map.get("RE", 0)
+            src_input = vrt_path
+            src_path = vrt_path
+            if feedback:
+                found_str = ", ".join(f"{k}=B{v}" for k, v in slot_map.items() if v > 0)
+                feedback.pushInfo(f"Stack virtual GDAL VRT construído: {found_str}.")
+        else:
+            if rl is None or not rl.isValid():
+                raise QgsProcessingException("Selecione um raster multibanda ou informe uma pasta/ZIP de bandas.")
+            src_input = rl
+            src_path = rl.dataProvider().dataSourceUri().split("|")[0]
+
+        orig_ds = _gdal_open_safe(src_path)
+        orig_bcount = orig_ds.RasterCount if orig_ds else 0
+        orig_ds = None
+
+        w_path = src_path
+        clipped_with_alpha = False
+
+        if sl:
+            if sl.featureCount() == 0:
+                raise QgsProcessingException("A camada de parcelas informada está vazia.")
+            processing.run(
+                "native:savefeatures",
+                {"INPUT": sl, "OUTPUT": tmp_mask_gpkg},
+                context=context,
+                feedback=feedback,
+            )
+            w_path = clip_raster_by_mask_safe(src_input, tmp_mask_gpkg, ctmp, context, feedback)
+            clipped_with_alpha = True
+
+        ds = _gdal_open_safe(w_path)
+        if ds is None:
+            raise QgsProcessingException("Não foi possível abrir o raster de trabalho.")
+        total_bands = ds.RasterCount
+
+        alpha_mask = None
+        if clipped_with_alpha and total_bands > orig_bcount:
+            ab = ds.GetRasterBand(total_bands).ReadAsArray()
+            alpha_mask = ab > 0
+
+        raw_bands = {}
+        band_dtypes = {}
+        band_nums = {"R": br, "G": bg, "B": bb, "NIR": bnir, "RE": bre}
+        for label_b, n in band_nums.items():
+            if n <= 0 or n > total_bands:
+                raw_bands[label_b] = None
+                continue
+            b = ds.GetRasterBand(n)
+            nd = b.GetNoDataValue()
+            a = b.ReadAsArray().astype(np.float32)
+            if nd is not None:
+                a = np.where(a == nd, np.nan, a)
+            if alpha_mask is not None:
+                a = np.where(alpha_mask, a, np.nan)
+            raw_bands[label_b] = a
+            band_dtypes[label_b] = b.DataType
+
+        norm_bands, scale_used = normalize_raw_bands(
+            raw_bands,
+            band_dtypes,
+            sensor_preset=eff_pr,
+            has_alpha_mask=(alpha_mask is not None),
+            boa_offset=boa_xml_offset,
+            boa_offset_mode=boa_offset_mode,
+        )
+        R = norm_bands["R"]
+        G = norm_bands["G"]
+        B = norm_bands["B"]
+        NIR = norm_bands["NIR"]
+        RE = norm_bands["RE"]
+
+        if scale_used > 1.0 and feedback:
+            loaded_lbls = [f"{k}(B{band_nums[k]})" for k in ("R", "G", "B", "NIR", "RE") if norm_bands[k] is not None]
+            boa_note = f" + BOA({int(boa_xml_offset)})" if boa_xml_offset < 0 else ""
+            feedback.pushInfo(
+                f"Normalização radiométrica uniforme aplicada (1/{int(scale_used)}{boa_note}): {', '.join(loaded_lbls)}."
+            )
+
+        active_bands = [arr for arr in (R, G, B, NIR, RE) if arr is not None]
+        if not active_bands:
+            raise QgsProcessingException(
+                f"Nenhuma banda válida foi carregada (o raster possui {total_bands} banda(s)). Verifique o preset ou mapeamento manual."
+            )
+        vm = np.isfinite(active_bands[0]).copy()
+        for ab in active_bands[1:]:
+            vm = vm & np.isfinite(ab)
+
+        # Aplica máscara de nuvens/sombras (SCL) apenas para cenas Sentinel-2 com banda SCL
+        if apply_scl_mask and scl_vrt_path and eff_pr == 2:
+            gt_d = ds.GetGeoTransform()
+            c_d, r_d = ds.RasterXSize, ds.RasterYSize
+            x0, x1 = gt_d[0], gt_d[0] + c_d * gt_d[1]
+            y0, y1 = gt_d[3], gt_d[3] + r_d * gt_d[5]
+            scl_fit_vrt = os.path.join(tmp_ws, "scl_fit.vrt")
+            sds_fit = gdal.Warp(
+                scl_fit_vrt,
+                scl_vrt_path,
+                format="VRT",
+                dstSRS=ds.GetProjection() or None,
+                outputBounds=(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)),
+                width=c_d,
+                height=r_d,
+                resampleAlg="near",
+            )
+            if sds_fit is not None:
+                sds_fit = None
+                scl_valid, cld_pct = read_scl_valid_mask(scl_fit_vrt, target_shape=(r_d, c_d))
+                if scl_valid is not None:
+                    vm = vm & scl_valid
+                    if feedback:
+                        feedback.pushInfo(
+                            f"Máscara de nuvens/sombras SCL aplicada ({cld_pct:.1f}% de pixels afetados removidos)."
+                        )
+
+        return ds, R, G, B, NIR, RE, vm, [tmp_ws]
+    except Exception:
+        ds = None
+        cleanup_temp_workspace(tmp_ws)
+        raise
+
+
+def save_geotiff(path, arr, ref_ds, nd=-9999.0):
+    R, C = arr.shape
+    ds = gdal.GetDriverByName("GTiff").Create(
+        path, C, R, 1, gdal.GDT_Float32, options=["COMPRESS=LZW"]
+    )
+    ds.SetGeoTransform(ref_ds.GetGeoTransform())
+    ds.SetProjection(ref_ds.GetProjection())
+    b = ds.GetRasterBand(1)
+    b.SetNoDataValue(float(nd))
+    b.WriteArray(np.where(np.isfinite(arr), arr, nd).astype(np.float32))
+    b.FlushCache()
+    ds = None
+
+
+def classify_std_sieve(arr, k_std, fmode, m_sz, s_px, ref_ds, out_tif=None, manual_bounds=None):
+    w = med_flt(arr.copy(), m_sz) if (fmode in (0, 1) and m_sz > 1) else arr.copy()
+    v = w[np.isfinite(w)]
+    if v.size == 0:
+        return np.zeros_like(w, dtype=np.uint8), 0.0, 1.0, 0.0, 1.0
+    gm, gs = float(np.mean(v)), float(np.std(v))
+    p2, p98 = np.percentile(v, [2, 98])
+    if manual_bounds is not None and len(manual_bounds) == 2 and manual_bounds[0] < manual_bounds[1]:
+        lo, hi = float(manual_bounds[0]), float(manual_bounds[1])
+    else:
+        lo, hi = gm - k_std * gs, gm + k_std * gs
+
+    cls = np.zeros(w.shape, dtype=np.uint8)
+    vm = np.isfinite(w)
+    cls[vm & (w < lo)] = 1
+    cls[vm & (w >= lo) & (w <= hi)] = 2
+    cls[vm & (w > hi)] = 3
+
+    R, C = cls.shape
+    if fmode in (0, 2) and s_px > 1:
+        # Executa SieveFilter em memória RAM (MEM driver) sem criar arquivos temporários na pasta do usuário
+        ds_mem = gdal.GetDriverByName("MEM").Create("", C, R, 1, gdal.GDT_Byte)
+        b = ds_mem.GetRasterBand(1)
+        b.SetNoDataValue(0)
+        b.WriteArray(cls)
+        mds = gdal.GetDriverByName("MEM").Create("", C, R, 1, gdal.GDT_Byte)
+        mb = mds.GetRasterBand(1)
+        mb.WriteArray(vm.astype(np.uint8))
+        gdal.SieveFilter(srcBand=b, maskBand=mb, dstBand=b, threshold=int(s_px), connectedness=8)
+        cls = b.ReadAsArray()
+        cls[~vm] = 0
+        mds = None
+        ds_mem = None
+
+    if out_tif:
+        ds = gdal.GetDriverByName("GTiff").Create(
+            out_tif, C, R, 1, gdal.GDT_Byte, options=["COMPRESS=LZW"]
+        )
+        ds.SetGeoTransform(ref_ds.GetGeoTransform())
+        ds.SetProjection(ref_ds.GetProjection())
+        b_out = ds.GetRasterBand(1)
+        b_out.SetNoDataValue(0)
+        b_out.WriteArray(cls)
+        b_out.FlushCache()
+        ds = None
+
+    return cls, gm, gs, float(p2), float(p98)
+
+
+def detect_and_count_weeds(
+    idx_arr,
+    veg_mask,
+    ref_ds,
+    out_gpkg,
+    min_cm2,
+    max_m2,
+    ctx,
+    fb,
+    layer_name="focos_daninhas",
+    append_to_gpkg=False,
+):
+    gt = ref_ds.GetGeoTransform()
+    px_w = abs(gt[1]) if gt else 0.03
+    px_h = abs(gt[5]) if gt else 0.03
+    px_area_cm2 = max(1e-8, px_w * px_h) * 10000.0
+
+    min_px = max(1, int(math.ceil(float(min_cm2) / px_area_cm2)))
+    max_px = max(min_px + 1, int((float(max_m2) * 10000.0) / px_area_cm2))
+
+    valid_vals = idx_arr[veg_mask & np.isfinite(idx_arr)]
+    weed_bool = np.zeros(idx_arr.shape, dtype=bool)
+    if valid_vals.size > 0:
+        med_v = float(np.median(valid_vals))
+        mad_v = float(np.median(np.abs(valid_vals - med_v))) * 1.4826
+        thr = med_v + max(0.03, 1.5 * mad_v)
+        weed_bool = veg_mask & np.isfinite(idx_arr) & (idx_arr >= thr)
+
+    labeled_arr = np.zeros(idx_arr.shape, dtype=np.int32)
+    n_comp = 0
+    if HAS_SCIPY and np.any(weed_bool):
+        raw_lbl, raw_n = sp_label(weed_bool)
+        if raw_n > 0:
+            counts = np.bincount(raw_lbl.ravel())
+            curr_id = 0
+            for cid_lbl in range(1, len(counts)):
+                cnt = int(counts[cid_lbl])
+                if min_px <= cnt <= max_px:
+                    curr_id += 1
+                    labeled_arr[raw_lbl == cid_lbl] = curr_id
+            n_comp = curr_id
+    elif np.any(weed_bool):
+        labeled_arr = weed_bool.astype(np.int32)
+        n_comp = 1
+
+    final_weed_mask = labeled_arr > 0
+    R, C = labeled_arr.shape
+    mem_ds = gdal.GetDriverByName("MEM").Create("", C, R, 1, gdal.GDT_Int32)
+    mem_ds.SetGeoTransform(ref_ds.GetGeoTransform())
+    mem_ds.SetProjection(ref_ds.GetProjection())
+    tb = mem_ds.GetRasterBand(1)
+    tb.SetNoDataValue(0)
+    tb.WriteArray(labeled_arr)
+
+    if os.path.dirname(out_gpkg):
+        os.makedirs(os.path.dirname(out_gpkg), exist_ok=True)
+
+    drv = ogr.GetDriverByName("GPKG")
+    if append_to_gpkg and os.path.exists(out_gpkg):
+        ds_out = drv.Open(out_gpkg, 1)
+        if ds_out is None:
+            ds_out = drv.CreateDataSource(out_gpkg)
+    else:
+        safe_remove_file(out_gpkg)
+        ds_out = drv.CreateDataSource(out_gpkg)
+
+    srs = osr.SpatialReference()
+    if ref_ds.GetProjection():
+        srs.ImportFromWkt(ref_ds.GetProjection())
+    lyr = ds_out.CreateLayer(str(layer_name or "focos_daninhas"), srs, ogr.wkbPolygon, ["OVERWRITE=YES"])
+    lyr.CreateField(ogr.FieldDefn("Foco_ID", ogr.OFTInteger))
+    gdal.Polygonize(tb, tb, lyr, 0, [], None)
+    mem_ds = None
+    ds_out = None
+
+    if fb:
+        fb.pushInfo(f"Plantas Daninhas identificadas: {n_comp} foco(s)/mancha(s).")
+    return final_weed_mask, out_gpkg
+
+
+def _fmt_pt_pct(val):
+    return f"{float(val):5.1f}%".replace(".", ",")
+
+
+def _compile_plot_label(metrics_summary_list, soil_pct=None):
+    """Compila o texto multilinhas do rótulo por parcela com vírgula decimal."""
+    blocks = []
+    for idx_name, p_alto, p_med, p_bxo in metrics_summary_list:
+        hdr = f"[{idx_name}]"
+        lines = [
+            hdr,
+            f"Alto:  {_fmt_pt_pct(p_alto)}",
+            f"Medio: {_fmt_pt_pct(p_med)}",
+            f"Baixo: {_fmt_pt_pct(p_bxo)}",
+        ]
+        if soil_pct is not None:
+            lines.append(f"Solo:  {_fmt_pt_pct(soil_pct)}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def rasterize_plots_grid(shape_layer, ref_ds, all_touched=False):
+    """Rasteriza a camada poligonal uma única vez para reutilização entre múltiplos índices."""
+    C, R = ref_ds.RasterXSize, ref_ds.RasterYSize
+    ids = gdal.GetDriverByName("MEM").Create("", C, R, 1, gdal.GDT_Int32)
+    ids.SetGeoTransform(ref_ds.GetGeoTransform())
+    ids.SetProjection(ref_ds.GetProjection())
+    ib = ids.GetRasterBand(1)
+    ib.Fill(0)
+    vds = ogr.GetDriverByName("Memory").CreateDataSource("pm")
+    srs = osr.SpatialReference()
+    if ref_ds.GetProjection():
+        srs.ImportFromWkt(ref_ds.GetProjection())
+    ol = vds.CreateLayer("p", srs, ogr.wkbPolygon)
+    ol.CreateField(ogr.FieldDefn("BID", ogr.OFTInteger))
+    flist = []
+    plot_centers = {}
+    for i, qf in enumerate(shape_layer.getFeatures(), 1):
+        flist.append((i, qf))
+        g = qf.geometry()
+        if g and not g.isEmpty():
+            if not g.isGeosValid():
+                g = g.makeValid()
+            pt_c = g.pointOnSurface().asPoint()
+            plot_centers[i] = (float(pt_c.x()), float(pt_c.y()))
+            og = ogr.CreateGeometryFromWkt(g.asWkt())
+            if og:
+                of = ogr.Feature(ol.GetLayerDefn())
+                of.SetGeometry(og)
+                of.SetField("BID", i)
+                ol.CreateFeature(of)
+    rast_opts = ["ATTRIBUTE=BID"]
+    if all_touched:
+        rast_opts.append("ALL_TOUCHED=TRUE")
+    gdal.RasterizeLayer(ids, [1], ol, options=rast_opts)
+    grid = ib.ReadAsArray()
+    ids = None
+    vds = None
+    return grid, flist, plot_centers
+
+
+def export_plot_stats(
+    shape_layer,
+    out_path,
+    out_xlsx,
+    ref_ds,
+    metrics,
+    fcv_arr=None,
+    adv_metrics=True,
+    weed_mask=None,
+    precomputed_grid=None,
+    layer_name=None,
+    overwrite_file=True,
+):
+    if precomputed_grid is not None:
+        grid, flist, plot_centers = precomputed_grid
+    else:
+        grid, flist, plot_centers = rasterize_plots_grid(shape_layer, ref_ds)
+
+    gt = ref_ds.GetGeoTransform()
+    px_area_m2 = abs(gt[1] * gt[5]) if gt else 0.0009
+
+    weed_lbl_grid = None
+    if weed_mask is not None and np.any(weed_mask):
+        weed_lbl_grid, _ = sp_label(weed_mask.astype(bool)) if HAS_SCIPY else (weed_mask.astype(np.int32), 1)
+
+    out_f = QgsFields(shape_layer.fields())
+    names = set(out_f.names())
+
+    def add_f(bn, kind="double", flen=0):
+        c = bn
+        k = 1
+        while c in names:
+            c = f"{bn}_{k}"
+            k += 1
+        out_f.append(make_qgs_field(c, kind=kind, length=flen))
+        names.add(c)
+
+    if fcv_arr is not None:
+        add_f("FCV_Pct", "double")
+        add_f("Solo_Sup_Pct", "double")
+    if weed_mask is not None:
+        add_f("Dan_Cont", "int")
+        add_f("Dan_Area_m2", "double")
+        add_f("Dan_Pct", "double")
+
+    stat_suffixes = ["Med", "Mdn", "DP", "Min", "Max"]
+    if adv_metrics:
+        stat_suffixes.extend(["P10", "P90", "IUD"])
+    stat_suffixes.extend(["P_Baixo", "P_Medio", "P_Alto"])
+
+    for m in metrics:
+        for s in stat_suffixes:
+            add_f(f"{m}_{s}", "double")
+
+    is_shp = bool(out_path and str(out_path).lower().endswith(".shp"))
+    add_f("Label_X", "double")
+    add_f("Label_Y", "double")
+    add_f("Rotulo", "string", flen=(254 if is_shp else 0))
+
+    wr = None
+    if out_path:
+        if overwrite_file:
+            safe_remove_file(out_path)
+        if os.path.dirname(out_path):
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        wr = create_vector_writer(
+            out_path,
+            out_f,
+            shape_layer.wkbType(),
+            shape_layer.crs(),
+            layer_name=layer_name,
+            overwrite_file=overwrite_file,
+        )
+
+    headers = [fld.name() for fld in out_f]
+    xlsx_rows = []
+    metric_tracker = {
+        m: {"med": [], "p10": [], "p90": [], "iud": [], "bxo": [], "med_c": [], "alt": [], "solo": []}
+        for m in metrics
+    }
+    weed_tracker = {"cont": [], "area": [], "pct": []}
+
+    for bid, qf in flist:
+        pm = grid == bid
+        tot_px_plot = int(np.sum(pm))
+        at = list(qf.attributes())
+        soil_pct_val = 0.0
+        has_soil_col = False
+        fcv_factor = 1.0
+        if fcv_arr is not None:
+            has_soil_col = True
+            fv = fcv_arr[pm]
+            fv = fv[np.isfinite(fv)]
+            if fv.size > 0:
+                fcv_val = round(float(np.mean(fv)), 2)
+                soil_pct_val = round(max(0.0, 100.0 - fcv_val), 2)
+                fcv_factor = max(0.0, min(1.0, fcv_val / 100.0))
+                at.extend([fcv_val, soil_pct_val])
+            else:
+                at.extend([None, None])
+
+        w_cnt_lbl = None
+        w_pct_lbl = None
+        if weed_mask is not None:
+            wm_p = weed_mask[pm]
+            w_px = int(np.sum(wm_p))
+            w_area = round(w_px * px_area_m2, 4)
+            w_pct = round((w_px * 100.0) / float(tot_px_plot), 2) if tot_px_plot > 0 else 0.0
+            if weed_lbl_grid is not None:
+                sub_ids = weed_lbl_grid[pm]
+                w_cnt = len([int(x) for x in np.unique(sub_ids) if x > 0])
+            else:
+                w_cnt = 1 if w_px > 0 else 0
+            at.extend([w_cnt, w_area, w_pct])
+            weed_tracker["cont"].append(w_cnt)
+            weed_tracker["area"].append(w_area)
+            weed_tracker["pct"].append(w_pct)
+            w_cnt_lbl = w_cnt
+            w_pct_lbl = w_pct
+
+        lbl_entries = []
+        for m, (ca, cla) in metrics.items():
+            pv = ca[pm]
+            pv = pv[np.isfinite(pv)]
+            if pv.size > 0:
+                v_med = round(float(np.mean(pv)), 4)
+                v_mdn = round(float(np.median(pv)), 4)
+                v_dp = round(float(np.std(pv)), 4)
+                v_min = round(float(np.min(pv)), 4)
+                v_max = round(float(np.max(pv)), 4)
+                st = [v_med, v_mdn, v_dp, v_min, v_max]
+                metric_tracker[m]["med"].append(v_med)
+
+                if adv_metrics:
+                    p10_v, p90_v = np.percentile(pv, [10, 90])
+                    v_p10 = round(float(p10_v), 4)
+                    v_p90 = round(float(p90_v), 4)
+                    cv_intra = abs(v_dp) / max(abs(v_med), 0.05)
+                    raw_unif = max(0.0, min(100.0, (1.0 - min(1.0, cv_intra)) * 100.0))
+                    v_iud = round(raw_unif * fcv_factor, 2)
+                    st.extend([v_p10, v_p90, v_iud])
+                    metric_tracker[m]["p10"].append(v_p10)
+                    metric_tracker[m]["p90"].append(v_p90)
+                    metric_tracker[m]["iud"].append(v_iud)
+            else:
+                st = [None] * (8 if adv_metrics else 5)
+
+            pc = cla[pm]
+            pc = pc[pc > 0]
+            if pc.size > 0:
+                pr = [round(float(np.sum(pc == c)) * 100.0 / float(pc.size), 2) for c in (1, 2, 3)]
+                metric_tracker[m]["bxo"].append(pr[0])
+                metric_tracker[m]["med_c"].append(pr[1])
+                metric_tracker[m]["alt"].append(pr[2])
+                metric_tracker[m]["solo"].append(soil_pct_val)
+            else:
+                pr = [0.0, 0.0, 0.0]
+            at.extend(st + pr)
+            lbl_entries.append((str(m).upper(), pr[2], pr[1], pr[0]))
+
+        cx, cy = plot_centers.get(bid, (None, None))
+        if lbl_entries:
+            rot_txt = _compile_plot_label(
+                lbl_entries,
+                soil_pct=(soil_pct_val if has_soil_col else None),
+            )
+        elif w_cnt_lbl is not None:
+            rot_txt = f"[DANINHAS]\nFocos: {w_cnt_lbl}\nCobert: {_fmt_pt_pct(w_pct_lbl)}"
+        else:
+            rot_txt = ""
+
+        if is_shp and len(rot_txt) > 254:
+            rot_txt = rot_txt[:254]
+
+        at.extend([cx, cy, rot_txt])
+        xlsx_rows.append(at)
+        if wr is not None:
+            nf = QgsFeature(out_f)
+            nf.setGeometry(qf.geometry())
+            nf.setAttributes(at)
+            wr.addFeature(nf)
+
+    if wr is not None:
+        del wr
+
+    sum_headers = [
+        "Variavel_Indice", "N_Parcelas", "Media_Geral", "Mediana_Geral",
+        "Desvio_Padrao", "CV_Pct", "Minimo_Parcela", "Maximo_Parcela",
+        "Media_P10_Base", "Media_P90_Topo", "Media_IUD_Uniformidade_Pct",
+        "Media_Pct_Baixo", "Media_Pct_Medio", "Media_Pct_Alto", "Media_Pct_Solo_Suprimido",
+    ]
+    sum_rows = []
+    for m, tk in metric_tracker.items():
+        vals = np.array(tk["med"], dtype=np.float64)
+        if vals.size > 0:
+            n_p = int(vals.size)
+            m_g = float(np.mean(vals))
+            dp_g = float(np.std(vals, ddof=1)) if n_p > 1 else 0.0
+            cv_g = round(abs(dp_g / m_g) * 100.0, 2) if abs(m_g) > 1e-7 else 0.0
+            sum_rows.append([
+                m, n_p, round(m_g, 4), round(float(np.median(vals)), 4),
+                round(dp_g, 4), cv_g, round(float(np.min(vals)), 4), round(float(np.max(vals)), 4),
+                round(float(np.mean(tk["p10"])), 4) if tk["p10"] else None,
+                round(float(np.mean(tk["p90"])), 4) if tk["p90"] else None,
+                round(float(np.mean(tk["iud"])), 2) if tk["iud"] else None,
+                round(float(np.mean(tk["bxo"])), 2) if tk["bxo"] else 0.0,
+                round(float(np.mean(tk["med_c"])), 2) if tk["med_c"] else 0.0,
+                round(float(np.mean(tk["alt"])), 2) if tk["alt"] else 0.0,
+                round(float(np.mean(tk["solo"])), 2) if tk["solo"] else 0.0,
+            ])
+
+    if weed_tracker["cont"]:
+        w_arr = np.array(weed_tracker["cont"], dtype=np.float64)
+        w_mean = float(np.mean(w_arr))
+        w_sd = float(np.std(w_arr, ddof=1)) if len(w_arr) > 1 else 0.0
+        w_cv = round((w_sd / w_mean) * 100.0, 2) if w_mean > 1e-7 else 0.0
+        sum_rows.append([
+            "Plantas_Daninhas_Contagem", int(len(w_arr)), round(w_mean, 2),
+            round(float(np.median(w_arr)), 2), round(w_sd, 2), w_cv,
+            round(float(np.min(w_arr)), 2), round(float(np.max(w_arr)), 2),
+            None, None, None, None, None, None,
+            round(float(np.mean(weed_tracker["pct"])), 2),
+        ])
+
+    if out_xlsx:
+        if not out_xlsx.lower().endswith(".xlsx"):
+            out_xlsx += ".xlsx"
+        write_native_xlsx(out_xlsx, headers, xlsx_rows, sum_headers, sum_rows)
+
+
+def export_single_metric_plot_stats(
+    shape_layer,
+    out_path,
+    ref_ds,
+    metric_name,
+    metric_tuple,
+    fcv_arr=None,
+    adv_metrics=True,
+    precomputed_grid=None,
+    layer_name=None,
+    overwrite_file=True,
+):
+    """Gera uma tabela vetorial de estatísticas dedicada a um único índice (arquivo próprio ou subcamada GPKG)."""
+    if not shape_layer or not out_path or not metric_tuple:
+        return
+    export_plot_stats(
+        shape_layer,
+        out_path,
+        out_xlsx=None,
+        ref_ds=ref_ds,
+        metrics={metric_name: metric_tuple},
+        fcv_arr=fcv_arr,
+        adv_metrics=adv_metrics,
+        weed_mask=None,
+        precomputed_grid=precomputed_grid,
+        layer_name=layer_name,
+        overwrite_file=overwrite_file,
+    )
+
+
+def infer_metric_name_from_layer(layer_name):
+    """Infere um rótulo curto (ex.: NDVI, NDRE, CHM) a partir do nome de um raster pronto."""
+    clean = os.path.splitext(os.path.basename(str(layer_name or "").strip()))[0]
+    clean = _re.sub(r"_(?:20\d{6}|\d{6})$", "", clean)
+    for pref in ("Parcelas_", "Indice_", "Mapa_", "WebODM_", "Copernicus_"):
+        if clean.lower().startswith(pref.lower()):
+            clean = clean[len(pref):]
+    # Se contiver algum índice conhecido no nome, prioriza-o
+    up = clean.upper()
+    for known in ("OSAVI", "MSAVI", "GNDVI", "NGRDI", "EXGR", "NDVI", "NDRE", "SAVI", "VARI", "CIRE", "CWSI", "CHM", "GLI", "EXG", "LAI"):
+        if _re.search(rf"(?:^|[_\-\s]){known}(?:[_\-\s]|$)", up):
+            return known
+    tok = _sanitize_index_token(clean)
+    return tok[:16] if tok else "INDICE"
+
+
+def _sanitize_index_token(raw_prefix):
+    cleaned = _re.sub(r"[^A-Za-z0-9_]+", "_", str(raw_prefix or "")).strip("_").upper()
+    return cleaned or "INDICE"
+
+
+def parse_layer_index_and_date(layer_name, fallback_date=""):
+    """Extrai o nome do índice (sanitizado) e a data DDMMAA a partir do nome da camada."""
+    clean = os.path.splitext(str(layer_name or "").strip())[0]
+    m = _re.match(r"^([A-Za-z0-9]+)_(\d{6})$", clean)
+    if m:
+        return _sanitize_index_token(m.group(1)), m.group(2)
+    m2 = _re.search(r"_(\d{6})$", clean)
+    if m2:
+        prefix = clean[:m2.start(0)].replace("Parcelas_", "").strip("_")
+        return _sanitize_index_token(prefix), m2.group(1)
+    prefix = clean.replace("Parcelas_", "").strip("_")
+    return _sanitize_index_token(prefix), normalize_img_date_ddmmaa(fallback_date)

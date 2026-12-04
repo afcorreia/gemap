@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Pacotes e builds locais (as Releases do GitHub publicam o .zip automaticamente)
+dist/
+build/
+*.egg-info/
+*.zip
+
+# QGIS e GIS temporários
+*.qgs~
+*.qgz~
+*.aux.xml
+*.ovr
+*.gpkg-shm
+*.gpkg-wal
+
+# Ambientes virtuais, IDEs e SO
+.venv/
+venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

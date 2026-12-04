@@ -1,0 +1,25 @@
+[general]
+name=GEMAP SR1
+qgisMinimumVersion=3.34
+qgisMaximumVersion=4.99
+description=Suite GEMAP SR1 Fenotipagem Agricola, Termal DJI e Estatistica
+version=0.23.0
+author=Prof. Arlindo Fabricio Correia - GEMAP / Unioeste
+email=arlindo.correia@unioeste.br
+about=Versao 0.23.0 (QGIS 3.34 LTR e 4.x): Assistente de Execucao Contextual (Opcao A) exibindo apenas opcoes compativeis com a fonte, bandas fisicas reais, sensor e perfil agronomico; calculo estrito somente das variaveis/indices efetivamente marcados (02A/02B/02C); isolamento completo entre drones (WebODM/Metashape/Mavic 3M) e ajustes Sentinel-2 (BOA/SCL); Inspetor Pre-Voo, ferramenta 02D para indices prontos, subpastas padronizadas e agrupamento automatico no topo do QGIS.
+hasProcessingProvider=yes
+tags=agronomia,drone,webodm,metashape,sentinel2,copernicus,mandioca,termal,daninhas,gemap,parcelas,talhoes,series_temporais,aacvv,pdf,xlsx,ddmmaa
+homepage=https://github.com/afcorreia/gemap
+tracker=https://github.com/afcorreia/gemap/issues
+repository=https://github.com/afcorreia/gemap
+license=GPL-3.0-or-later
+supportsQt6=True
+category=Analysis
+icon=resources/icon.png
+experimental=False
+deprecated=False
+changelog=
+    0.23.0 - Assistente de Execucao Contextual (Opcao A), calculo estrito apenas das opcoes marcadas (02A/02B/02C) e isolamento total entre sensores de drone e ajustes Sentinel-2 (BOA/SCL).
+    0.22.0 - Inspetor Pre-Voo (SRC, GSD/densidade, radiometria e nuvens SCL), suporte a bandas individuais/Sentinel-2 (.SAFE/.zip via GDAL VRT + BOA -1000), ferramenta 02D para indices ja processados, subpastas padronizadas e agrupamento sem conflito no topo do QGIS com GPKG multi-tabela.
+    0.21.0 - Compatibilidade nativa QGIS 3.34 LTR e QGIS 4.x (PyQt6 / GDAL 4), normalizacao radiometrica uniforme, rampa termal/CWSI invertida, perfis agronomicos 1-6 ativos, ANOVA DBC balanceada/desbalanceada (Tipo II), agrupamento exato Piepho (2004) e exportacao segura CSV/R/PDF.
+    0.20.1 - Fluxo modular em 3 etapas: malhas de parcelas (1A-1C), indices RGB/multiespectrais, plantas daninhas, termal DJI/CWSI, estatistica experimental (3A), talhoes (3B), series temporais/AACVV (3C) e relatorios PDF.
