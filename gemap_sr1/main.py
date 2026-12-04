@@ -37,7 +37,7 @@ class GemapSR1Plugin:
 
         self.action = QAction(
             self._resolve_icon(),
-            "GEMAP SR1 v0.23.0 — Fluxo de Trabalho",
+            "GEMAP SR1 v0.24.0 — Fluxo de Trabalho",
             self.iface.mainWindow(),
         )
         self.action.setObjectName("gemap_sr1_toggle_dock")

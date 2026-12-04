@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Assistente de Execução Contextual (Opção A — GEMAP SR1 v0.23.0).
+"""Assistente de Execução Contextual (Opção A — GEMAP SR1 v0.24.0).
 Exibe exclusivamente as opções pertinentes à fonte, bandas físicas reais,
 sensor, perfil agronômico e camada de parcelas já definidos no painel lateral."""
 import os
@@ -229,10 +229,10 @@ class GemapContextualExecutionDialog(QDialog):
         self.chk_ready_otsu = None
 
         title_map = {
-            "spectral": "Execução Contextual — Índices Espectrais (v0.23.0)",
-            "weeds": "Execução Contextual — Plantas Daninhas (v0.23.0)",
-            "thermal": "Execução Contextual — Termal DJI / CWSI (v0.23.0)",
-            "precomputed_index": "Execução Contextual — Índices Já Processados (v0.23.0)",
+            "spectral": "Execução Contextual — Índices Espectrais (v0.24.0)",
+            "weeds": "Execução Contextual — Plantas Daninhas (v0.24.0)",
+            "thermal": "Execução Contextual — Termal DJI / CWSI (v0.24.0)",
+            "precomputed_index": "Execução Contextual — Índices Já Processados (v0.24.0)",
         }
         self.setWindowTitle(f"GEMAP SR1 — {title_map.get(self.pipeline_mode, 'Execução Contextual')}")
         self.resize(650, 620)
@@ -1177,7 +1177,7 @@ class GemapContextualExecutionDialog(QDialog):
             if self.iface and self.iface.messageBar():
                 mb = self.iface.messageBar()
                 getattr(mb, "pushSuccess", mb.pushInfo)(
-                    "GEMAP SR1 v0.23.0",
+                    "GEMAP SR1 v0.24.0",
                     f"Processamento concluído. Resultados salvos em {out_dir}.",
                 )
         else:

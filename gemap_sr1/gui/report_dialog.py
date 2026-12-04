@@ -24,7 +24,7 @@ class RelatorioEstatisticoDialog(QDialog):
         self.out_dir = out_dir
         self.out_xlsx = out_xlsx
         self.plugin_dir = plugin_dir
-        self.setWindowTitle("GEMAP SR1 v0.23.0 — Relatório Estatístico Experimental")
+        self.setWindowTitle("GEMAP SR1 v0.24.0 — Relatório Estatístico Experimental")
         self.resize(960, 720)
         self._build_ui()
 
@@ -60,7 +60,7 @@ class RelatorioEstatisticoDialog(QDialog):
             hlay.addWidget(lbl_logo)
 
         tbox = QVBoxLayout()
-        t1 = QLabel("Relatório Estatístico Experimental — GEMAP SR1 v0.23.0")
+        t1 = QLabel("Relatório Estatístico Experimental — GEMAP SR1 v0.24.0")
         t1.setStyleSheet("color: #FFFFFF; font-weight: bold; font-size: 12pt;")
         t2 = QLabel(f"Planilha (.xlsx): {self.out_xlsx}")
         t2.setStyleSheet("color: #E8EAF6; font-size: 9pt;")
@@ -243,7 +243,7 @@ class RelatorioEstatisticoDialog(QDialog):
           table.data td {{ padding: 4px; border: 1px solid #CCC; }}
         </style></head><body>
           <h1>Relatório estatístico do índice {_esc(idx_nm)} da data {_esc(dt_code)}</h1>
-          <p style="color:#555; font-size:8.5pt;">GEMAP SR1 v0.23.0 • Unioeste / CCA-MCR • Gerado em {datetime.datetime.now().strftime("%d/%m/%Y %H:%M")}</p>
+          <p style="color:#555; font-size:8.5pt;">GEMAP SR1 v0.24.0 • Unioeste / CCA-MCR • Gerado em {datetime.datetime.now().strftime("%d/%m/%Y %H:%M")}</p>
           {build_metadata_html_block(meta_dlg.metadata)}
           <h2>Resumo da ANOVA</h2>
           <table class="data">

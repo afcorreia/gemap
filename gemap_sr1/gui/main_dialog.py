@@ -56,7 +56,7 @@ class UserManualDialog(QDialog):
 
     def __init__(self, initial_tab=0, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("GEMAP SR1 v0.23.0 — Instruções e Guia das Ferramentas")
+        self.setWindowTitle("GEMAP SR1 v0.24.0 — Instruções e Guia das Ferramentas")
         self.resize(840, 670)
         lay = QVBoxLayout(self)
 
@@ -67,7 +67,7 @@ class UserManualDialog(QDialog):
         )
         hlay = QVBoxLayout(hdr)
         hlay.setSpacing(2)
-        lbl_t = QLabel("Manual Operacional — GEMAP SR1 (v0.23.0)")
+        lbl_t = QLabel("Manual Operacional — GEMAP SR1 (v0.24.0)")
         lbl_t.setStyleSheet("color: #FFFFFF; font-weight: bold; font-size: 11.5pt; border: none;")
         lbl_s = QLabel("Guia detalhado por etapa do painel principal • Unioeste / CCA-MCR (QGIS 3.34 LTR & 4.x)")
         lbl_s.setStyleSheet("color: #DCE1F9; font-size: 8.8pt; border: none;")
@@ -82,7 +82,7 @@ class UserManualDialog(QDialog):
         tab_overview.setHtml(
             """
             <h2 style="color:#373A68;">Visão Geral do Fluxo de Trabalho</h2>
-            <p>O <b>GEMAP SR1 (v0.23.0)</b> integra em 3 etapas sequenciais a delimitação de parcelas ou talhões,
+            <p>O <b>GEMAP SR1 (v0.24.0)</b> integra em 3 etapas sequenciais a delimitação de parcelas ou talhões,
             a validação pré-voo de qualidade (SRC, GSD, radiometria e nuvens), o <b>Assistente de Execução Contextual</b>
             (exibindo somente opções compatíveis com a fonte, bandas físicas e cultura, calculando estritamente apenas o que
             estiver marcado) e a análise estatística experimental, de talhões comerciais e de séries temporais.</p>
@@ -178,7 +178,7 @@ class GemapSR1DockWidget(QDockWidget):
     """Painel lateral encaixável (DockWidget) com fluxo sequencial."""
 
     def __init__(self, iface, parent=None):
-        super().__init__("GEMAP SR1 v0.23.0 — Fluxo de Trabalho", parent or iface.mainWindow())
+        super().__init__("GEMAP SR1 v0.24.0 — Fluxo de Trabalho", parent or iface.mainWindow())
         self.setObjectName("GemapSR1WorkflowDock")
         self.iface = iface
         self.canvas = iface.mapCanvas()
@@ -250,7 +250,7 @@ class GemapSR1DockWidget(QDockWidget):
         tbox.setSpacing(1)
         lbl_t = QLabel("GEMAP SR1 — Agricultura de Precisão")
         lbl_t.setStyleSheet("color: #FFFFFF; font-weight: bold; font-size: 10.5pt; border: none;")
-        lbl_s = QLabel("Unioeste / CCA-MCR • v0.23.0")
+        lbl_s = QLabel("Unioeste / CCA-MCR • v0.24.0")
         lbl_s.setStyleSheet("color: #DCE1F9; font-size: 8.5pt; border: none;")
         tbox.addWidget(lbl_t)
         tbox.addWidget(lbl_s)
@@ -715,7 +715,7 @@ class GemapSR1DockWidget(QDockWidget):
     def _open_inspection_details_dialog(self):
         rep = self._refresh_preflight_diagnostic()
         dlg = QDialog(self.iface.mainWindow())
-        dlg.setWindowTitle("Diagnóstico Pré-Voo — GEMAP SR1 v0.23.0")
+        dlg.setWindowTitle("Diagnóstico Pré-Voo — GEMAP SR1 v0.24.0")
         dlg.resize(620, 460)
         vlay = QVBoxLayout(dlg)
         tb = QTextBrowser()

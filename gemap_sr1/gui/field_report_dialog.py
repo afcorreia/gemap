@@ -33,7 +33,7 @@ class RelatorioTalhoesDialog(QDialog):
             mode_lbl = "Comparação Entre Talhões (Sem ANOVA)"
         else:
             mode_lbl = "Análise de Série Temporal (Multi-Datas)"
-        self.setWindowTitle(f"GEMAP SR1 v0.23.0 — Análise de Talhões ({mode_lbl})")
+        self.setWindowTitle(f"GEMAP SR1 v0.24.0 — Análise de Talhões ({mode_lbl})")
         self.resize(980, 730)
         self._build_ui(mode_lbl)
 
@@ -69,7 +69,7 @@ class RelatorioTalhoesDialog(QDialog):
             hlay.addWidget(lbl_logo)
 
         tbox = QVBoxLayout()
-        t1 = QLabel(f"Análise Estatística de Talhões — {mode_lbl} (v0.23.0)")
+        t1 = QLabel(f"Análise Estatística de Talhões — {mode_lbl} (v0.24.0)")
         t1.setStyleSheet("color: #FFFFFF; font-weight: bold; font-size: 11.5pt;")
         t2 = QLabel(f"Planilha (.xlsx): {self.out_xlsx}")
         t2.setStyleSheet("color: #E8EAF6; font-size: 9pt;")
@@ -348,7 +348,7 @@ class RelatorioTalhoesDialog(QDialog):
           table.data td {{ padding: 4px; border: 1px solid #CCC; }}
         </style></head><body>
           <h1>Relatório estatístico do índice {_esc(idx_nm)} da data {_esc(dt_code)}</h1>
-          <p style="color:#555; font-size:8.5pt;">GEMAP SR1 v0.23.0 • Unioeste / CCA-MCR • Gerado em {datetime.datetime.now().strftime("%d/%m/%Y %H:%M")}</p>
+          <p style="color:#555; font-size:8.5pt;">GEMAP SR1 v0.24.0 • Unioeste / CCA-MCR • Gerado em {datetime.datetime.now().strftime("%d/%m/%Y %H:%M")}</p>
           {build_metadata_html_block(meta_dlg.metadata)}
           {"".join(body_sections)}
           <h3>Gráficos (300 DPI)</h3>

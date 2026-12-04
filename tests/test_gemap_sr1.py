@@ -765,7 +765,15 @@ def test_qgis4_classfactory_initgui_and_provider_lifecycle(qgis_app):
 
     plugin.toggle_dock(True)
     assert plugin.dock is not None
-    assert "v0.23.0" in plugin.dock.windowTitle()
+    assert "v0.24.0" in plugin.dock.windowTitle()
+
+    zenodo_json = os.path.join(WORKSPACE, ".zenodo.json")
+    if os.path.isfile(zenodo_json):
+        import json
+        with open(zenodo_json, "r", encoding="utf-8") as fh:
+            zdata = json.load(fh)
+        assert zdata["version"] == "0.24.0"
+        assert "Geoprocessamento, Meio Ambiente e Agricultura de Precisão" in zdata["creators"][0]["affiliation"]
 
     plugin.unload()
     assert QgsApplication.processingRegistry().providerById("gemap_sr1") is None

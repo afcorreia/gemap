@@ -1,0 +1,39 @@
+{
+  "title": "GEMAP SR1 — Suíte de Fenotipagem Agrícola, Sensoriamento Remoto, Termografia DJI e Estatística para QGIS",
+  "version": "0.24.0",
+  "upload_type": "software",
+  "license": "GPL-3.0-or-later",
+  "access_right": "open",
+  "language": "por",
+  "creators": [
+    {
+      "name": "Correia, Arlindo Fabrício",
+      "affiliation": "Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisão (GEMAP) - Centro de Ciências Agrárias (CCA) - Universidade Estadual do Oeste do Paraná (Unioeste)",
+      "orcid": "0000-0001-8020-5425"
+    }
+  ],
+  "keywords": [
+    "QGIS",
+    "agricultura de precisão",
+    "fenotipagem agrícola",
+    "sensoriamento remoto",
+    "índices espectrais",
+    "Sentinel-2",
+    "VANT",
+    "termografia",
+    "CWSI",
+    "plantas daninhas",
+    "estatística experimental",
+    "GEMAP",
+    "Unioeste"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/afcorreia/gemap",
+      "relation": "isSupplementTo",
+      "resource_type": "software"
+    }
+  ],
+  "description": "<p><strong>GEMAP SR1</strong> é um complemento modular de Processing e interface gráfica para <strong>QGIS 3.34 LTR+ e QGIS 4.x (PyQt6 / GDAL 4)</strong> desenvolvido pelo <strong>Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisão (GEMAP)</strong> do Centro de Ciências Agrárias (CCA) da Universidade Estadual do Oeste do Paraná (<strong>Unioeste</strong> — Campus Marechal Cândido Rondon).</p><p>Integra delimitação de parcelas experimentais e talhões, Inspetor Pré-Voo (SRC, GSD/densidade, radiometria e nuvens SCL), Assistente de Execução Contextual para 13 índices espectrais (RGB, multiespectral VANT e Sentinel-2 Copernicus .SAFE/.zip via GDAL VRT com compensação BOA -1000), detecção de plantas daninhas, termografia infravermelha DJI/CWSI, importação de índices já processados e análise estatística experimental e de talhões (ANOVA DIC/DBC + Tukey/Piepho, Welch/Mann-Whitney/Kruskal-Wallis-Holm e Séries Temporais com AACVV).</p><p><strong>Equipe GEMAP (ORCIDs vinculados — consolidação nominal prevista para v0.5.0):</strong><br/>Líder Pós-Graduação em Agronomia: 0000-0003-3287-5031 | Líder Graduação em Agronomia: 0009-0006-9870-9203 | Pós-Graduação em Agronomia: 0009-0000-0160-6483; 0000-0001-7172-2332; 0009-0001-3544-7449; 0009-0000-9228-7093; 0009-0009-4896-4662; 0009-0004-9533-6507 | Graduação em Agronomia: 0009-0006-5308-0755; 0009-0005-8540-7946.</p>",
+  "notes": "DOI oficial da versão 0.24.0: https://doi.org/10.5281/zenodo.24841165. Versão em desenvolvimento; consolidação nominal completa de todos os coautores da equipe GEMAP no bloco creators prevista para a versão 0.5.0."
+}

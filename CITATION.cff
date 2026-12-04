@@ -2,19 +2,26 @@ cff-version: 1.2.0
 title: "GEMAP SR1 — Suíte de Fenotipagem Agrícola, Sensoriamento Remoto, Termografia DJI e Estatística para QGIS"
 message: "Se você utilizar o GEMAP SR1 em pesquisas, artigos, dissertações, teses ou relatórios técnicos, por favor cite este software conforme abaixo."
 type: software
-version: "0.23.0"
+version: "0.24.0"
 date-released: "2026-12-04"
+doi: "10.5281/zenodo.24841165"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.24841165"
+    description: "Registro oficial da versão 0.24.0 no Zenodo"
 license: "GPL-3.0-or-later"
 repository-code: "https://github.com/afcorreia/gemap"
 url: "https://github.com/afcorreia/gemap"
 abstract: >-
   Complemento modular de Processing e interface gráfica para QGIS 3.34 LTR+ e QGIS 4.x (PyQt6/GDAL 4)
-  voltado à agricultura de precisão e fenotipagem agrícola de alto rendimento. Integra delimitação de
-  parcelas experimentais e talhões, inspeção pré-voo de qualidade (SRC, GSD, radiometria e nuvens SCL),
-  cálculo contextual de 13 índices espectrais (RGB, multiespectral VANT e Sentinel-2 Copernicus .SAFE/.zip
-  via GDAL VRT com compensação BOA -1000), detecção isolada de plantas daninhas, termografia infravermelha
-  DJI/CWSI, importação de índices prontos e análise estatística completa (ANOVA DIC/DBC + Tukey/Piepho,
-  análise de talhões sem ANOVA e séries temporais multi-datas com AACVV, exportando .xlsx, .PDF e .R).
+  voltado à agricultura de precisão e fenotipagem agrícola de alto rendimento, desenvolvido pelo
+  Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisão (GEMAP / CCA / Unioeste).
+  Integra delimitação de parcelas experimentais e talhões, inspeção pré-voo de qualidade (SRC, GSD,
+  radiometria e nuvens SCL), assistente de execução contextual para 13 índices espectrais (RGB,
+  multiespectral VANT e Sentinel-2 Copernicus .SAFE/.zip via GDAL VRT com compensação BOA -1000),
+  detecção isolada de plantas daninhas, termografia infravermelha DJI/CWSI, importação de índices
+  prontos e análise estatística completa (ANOVA DIC/DBC + Tukey/Piepho, análise de talhões sem ANOVA
+  e séries temporais multi-datas com AACVV, exportando .xlsx, .PDF e .R).
 keywords:
   - QGIS
   - agricultura de precisão
@@ -27,19 +34,62 @@ keywords:
   - CWSI
   - plantas daninhas
   - estatística experimental
+  - GEMAP
   - Unioeste
 authors:
   - given-names: "Arlindo Fabrício"
     family-names: "Correia"
     email: "arlindo.correia@unioeste.br"
-    affiliation: "Grupo de Estudos em Mecanização e Agricultura de Precisão (GEMAP) - Centro de Ciências Agrárias (CCA) - Universidade Estadual do Oeste do Paraná (Unioeste)"
+    affiliation: "Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisão (GEMAP) - Centro de Ciências Agrárias (CCA) - Universidade Estadual do Oeste do Paraná (Unioeste)"
     orcid: "https://orcid.org/0000-0001-8020-5425"
   # ---------------------------------------------------------------------------
-  # Para cadastrar novos integrantes / coautores da equipe GEMAP futuramente,
-  # basta descomentar e duplicar o bloco abaixo mantendo o mesmo recuo YAML:
+  # Equipe GEMAP (ORCIDs já registrados — nomes nominais a consolidar na v0.5.0
+  # após atualização dos perfis pela equipe no orcid.org):
   # ---------------------------------------------------------------------------
-  # - given-names: "Nome do Coautor"
-  #   family-names: "Sobrenome"
-  #   email: "email@unioeste.br"
-  #   affiliation: "GEMAP - Centro de Ciências Agrárias (CCA) - Unioeste"
-  #   orcid: "https://orcid.org/0000-0000-0000-0000"
+  # Líder — Pós-Graduação em Agronomia:
+  # - given-names: ""
+  #   family-names: ""
+  #   affiliation: "GEMAP - Programa de Pós-Graduação em Agronomia (CCA) - Unioeste"
+  #   orcid: "https://orcid.org/0000-0003-3287-5031"
+  #
+  # Líder — Graduação em Agronomia:
+  # - given-names: ""
+  #   family-names: ""
+  #   affiliation: "GEMAP - Graduação em Agronomia (CCA) - Unioeste"
+  #   orcid: "https://orcid.org/0009-0006-9870-9203"
+  #
+  # Equipe — Pós-Graduação em Agronomia:
+  # - given-names: ""
+  #   family-names: ""
+  #   affiliation: "GEMAP - Programa de Pós-Graduação em Agronomia (CCA) - Unioeste"
+  #   orcid: "https://orcid.org/0009-0000-0160-6483"
+  # - given-names: ""
+  #   family-names: ""
+  #   affiliation: "GEMAP - Programa de Pós-Graduação em Agronomia (CCA) - Unioeste"
+  #   orcid: "https://orcid.org/0000-0001-7172-2332"
+  # - given-names: ""
+  #   family-names: ""
+  #   affiliation: "GEMAP - Programa de Pós-Graduação em Agronomia (CCA) - Unioeste"
+  #   orcid: "https://orcid.org/0009-0001-3544-7449"
+  # - given-names: ""
+  #   family-names: ""
+  #   affiliation: "GEMAP - Programa de Pós-Graduação em Agronomia (CCA) - Unioeste"
+  #   orcid: "https://orcid.org/0009-0000-9228-7093"
+  # - given-names: ""
+  #   family-names: ""
+  #   affiliation: "GEMAP - Programa de Pós-Graduação em Agronomia (CCA) - Unioeste"
+  #   orcid: "https://orcid.org/0009-0009-4896-4662"
+  # - given-names: ""
+  #   family-names: ""
+  #   affiliation: "GEMAP - Programa de Pós-Graduação em Agronomia (CCA) - Unioeste"
+  #   orcid: "https://orcid.org/0009-0004-9533-6507"
+  #
+  # Equipe — Graduação em Agronomia:
+  # - given-names: ""
+  #   family-names: ""
+  #   affiliation: "GEMAP - Graduação em Agronomia (CCA) - Unioeste"
+  #   orcid: "https://orcid.org/0009-0006-5308-0755"
+  # - given-names: ""
+  #   family-names: ""
+  #   affiliation: "GEMAP - Graduação em Agronomia (CCA) - Unioeste"
+  #   orcid: "https://orcid.org/0009-0005-8540-7946"

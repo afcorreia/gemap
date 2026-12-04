@@ -1,11 +1,12 @@
 # GEMAP SR1 — Fenotipagem Agrícola, Sensoriamento Remoto e Estatística para QGIS
 
-[![Versão](https://img.shields.io/badge/vers%C3%A3o-0.23.0-157006.svg)](https://github.com/afcorreia/gemap/releases)
+[![Versão](https://img.shields.io/badge/vers%C3%A3o-0.24.0-157006.svg)](https://github.com/afcorreia/gemap/releases)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24841165.svg)](https://doi.org/10.5281/zenodo.24841165)
 [![QGIS](https://img.shields.io/badge/QGIS-3.34%20LTR%2B%20%7C%204.x%20(Qt6)-373A68.svg)](https://qgis.org/)
 [![Licença](https://img.shields.io/badge/licen%C3%A7a-GPL--3.0--or--later-B0284B.svg)](LICENSE)
 [![ORCID](https://img.shields.io/badge/ORCID-0000--0001--8020--5425-A6CE39.svg)](https://orcid.org/0000-0001-8020-5425)
 
-> **Desenvolvido pelo GEMAP — Grupo de Estudos em Mecanização e Agricultura de Precisão**  
+> **Desenvolvido pelo GEMAP — Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisão**  
 > Centro de Ciências Agrárias (CCA) • Universidade Estadual do Oeste do Paraná (**Unioeste**) — Campus Marechal Cândido Rondon (PR, Brasil).
 
 ---
@@ -39,7 +40,7 @@ flowchart LR
 - Nenhuma dependência externa extra além do ambiente Python padrão do QGIS (`PyQt`, `GDAL/OGR`, `NumPy`, `SciPy`, `Matplotlib`).
 
 ### Instalação a partir do pacote `.zip`
-1. Baixe o arquivo `gemap_sr1_v0.23.0.zip` na aba [**Releases**](https://github.com/afcorreia/gemap/releases).
+1. Baixe o arquivo `gemap_sr1_v0.24.0.zip` na aba [**Releases**](https://github.com/afcorreia/gemap/releases).
 2. No QGIS, acesse **Complementos → Gerenciar e Instalar Complementos… → Instalar a partir do ZIP**.
 3. Selecione o arquivo `.zip` baixado e clique em **Instalar Complemento**.
 4. O painel lateral é aberto pelo botão **GEMAP SR1** na barra de ferramentas ou em **Complementos → GEMAP SR1**, e todas as 10 ferramentas ficam registradas na **Caixa de Ferramentas de Processamento**.
@@ -62,6 +63,7 @@ gemap/
 ├── README.md                          # Apresentação principal
 ├── LICENSE                            # Licença GNU GPL v3.0
 ├── CITATION.cff                       # Metadados oficiais de citação acadêmica
+├── .zenodo.json                       # Integração oficial GitHub ↔ Zenodo (DOI)
 ├── CHANGELOG.md                       # Histórico de versões
 ├── docs/
 │   ├── manual_usuario.md              # Guia operacional e dicionário de colunas
@@ -90,28 +92,37 @@ gemap/
 
 ## Equipe e Créditos Institucionais
 
-- **Coordenação e Autor Principal:** Prof. Dr. **Arlindo Fabrício Correia** ([ORCID 0000-0001-8020-5425](https://orcid.org/0000-0001-8020-5425)) — `arlindo.correia@unioeste.br`
-- **Grupo de Pesquisa:** Grupo de Estudos em Mecanização e Agricultura de Precisão (**GEMAP**) — Centro de Ciências Agrárias (**CCA**) — **Unioeste** (Campus Marechal Cândido Rondon).
-- **Equipe Colaboradora:** *cadastros dos pesquisadores, pós-graduandos e bolsistas do GEMAP serão adicionados continuamente neste arquivo e no [CITATION.cff](CITATION.cff).*
+**Grupo de Pesquisa:** Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisão (**GEMAP**) — Centro de Ciências Agrárias (**CCA**) — Universidade Estadual do Oeste do Paraná (**Unioeste**), Campus Marechal Cândido Rondon (PR, Brasil).
+
+| Função no GEMAP | Identificador ORCID |
+| :--- | :--- |
+| **Coordenação / Autor Principal** — Prof. Dr. Arlindo Fabrício Correia (`arlindo.correia@unioeste.br`) | [0000-0001-8020-5425](https://orcid.org/0000-0001-8020-5425) |
+| **Líder — Pós-Graduação em Agronomia** | [0000-0003-3287-5031](https://orcid.org/0000-0003-3287-5031) |
+| **Líder — Graduação em Agronomia** | [0009-0006-9870-9203](https://orcid.org/0009-0006-9870-9203) |
+| **Equipe — Pós-Graduação em Agronomia** | [0009-0000-0160-6483](https://orcid.org/0009-0000-0160-6483) · [0000-0001-7172-2332](https://orcid.org/0000-0001-7172-2332) · [0009-0001-3544-7449](https://orcid.org/0009-0001-3544-7449) · [0009-0000-9228-7093](https://orcid.org/0009-0000-9228-7093) · [0009-0009-4896-4662](https://orcid.org/0009-0009-4896-4662) · [0009-0004-9533-6507](https://orcid.org/0009-0004-9533-6507) |
+| **Equipe — Graduação em Agronomia** | [0009-0006-5308-0755](https://orcid.org/0009-0006-5308-0755) · [0009-0005-8540-7946](https://orcid.org/0009-0005-8540-7946) |
+
+*(Nota: os nomes nominais dos perfis ORCID da equipe estão em atualização direta pelos integrantes no registro ORCID e serão consolidados formalmente nos metadados `CITATION.cff` e `.zenodo.json` na versão `0.5.0`.)*
 
 ---
 
 ## Como Citar
 
-Você pode utilizar o botão **"Cite this repository"** na barra lateral do GitHub (gerado automaticamente a partir de [CITATION.cff](CITATION.cff)) ou a referência abaixo:
+Você pode utilizar o botão **"Cite this repository"** na barra lateral do GitHub (gerado automaticamente a partir de [CITATION.cff](CITATION.cff)) ou a referência oficial com **DOI Zenodo**:
 
 **APA:**
-> Correia, A. F. (2026). *GEMAP SR1: Suíte de Fenotipagem Agrícola, Sensoriamento Remoto, Termografia DJI e Estatística para QGIS* (Versão 0.23.0) [Software]. GEMAP / CCA / Unioeste. https://github.com/afcorreia/gemap
+> Correia, A. F. (2026). *GEMAP SR1: Suíte de Fenotipagem Agrícola, Sensoriamento Remoto, Termografia DJI e Estatística para QGIS* (Versão 0.24.0) [Software]. GEMAP — Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisão / CCA / Unioeste. https://doi.org/10.5281/zenodo.24841165
 
 **BibTeX:**
 ```bibtex
 @software{correia2026gemapsr1,
   author       = {Correia, Arlindo Fabr{\'i}cio},
   title        = {{GEMAP SR1: Su{\'i}te de Fenotipagem Agr{\'i}cola, Sensoriamento Remoto, Termografia DJI e Estat{\'i}stica para QGIS}},
-  version      = {0.23.0},
+  version      = {0.24.0},
   year         = {2026},
-  publisher    = {GEMAP / CCA / Unioeste},
-  url          = {https://github.com/afcorreia/gemap}
+  publisher    = {Zenodo},
+  doi          = {10.5281/zenodo.24841165},
+  url          = {https://doi.org/10.5281/zenodo.24841165}
 }
 ```
 

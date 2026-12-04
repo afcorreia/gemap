@@ -36,7 +36,7 @@ class GemapSR1Provider(QgsProcessingProvider):
         return "GEMAP SR1 (Parcelas, Indices & Estatistica)"
 
     def longName(self):
-        return "GEMAP SR1 v0.23.0 - Fenotipagem e Estatistica"
+        return "GEMAP SR1 v0.24.0 - Fenotipagem e Estatistica"
 
     def icon(self):
         p = os.path.dirname(__file__)

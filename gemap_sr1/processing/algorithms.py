@@ -1794,7 +1794,7 @@ class GemapStatisticalAnalysisAlgorithm(QgsProcessingAlgorithm):
         if exp_r or d_type == 2:
             csv_cols = write_safe_r_csv(csv_path, all_fields, raw_rows, exclude_cols=("Rotulo",))
             r_cmd_lines = [
-                "# GEMAP SR1 v0.23.0 - Script R / ExpDes.pt",
+                "# GEMAP SR1 v0.24.0 - Script R / ExpDes.pt",
                 f'setwd("{r_escape_string(rel_dir)}")',
                 f'dados <- read.csv("{r_escape_string(csv_name)}", sep=";", dec=".", stringsAsFactors=TRUE, check.names=FALSE)',
                 'if (!require("ExpDes.pt")) install.packages("ExpDes.pt")',
@@ -2181,7 +2181,7 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
         if exp_r:
             csv_cols = write_safe_r_csv(csv_path, all_fields, raw_rows, exclude_cols=("Rotulo",))
             r_lines = [
-                "# GEMAP SR1 v0.23.0 - Análise Estatística de Talhões (Sem ANOVA)",
+                "# GEMAP SR1 v0.24.0 - Análise Estatística de Talhões (Sem ANOVA)",
                 f'setwd("{r_escape_string(rel_dir)}")',
                 f'dados <- read.csv("{r_escape_string(csv_name)}", sep=";", dec=".", stringsAsFactors=TRUE, check.names=FALSE)',
             ]
@@ -2840,7 +2840,7 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
             r_scr = os.path.join(rel_dir, f"Analise_R_Serie_Temporal_{idx_label}_{span_tag}.R")
             write_safe_r_csv(r_csv, unit_headers, unit_rows, exclude_cols=())
             r_lines = [
-                "# GEMAP SR1 v0.23.0 - Série Temporal",
+                "# GEMAP SR1 v0.24.0 - Série Temporal",
                 f'setwd("{r_escape_string(rel_dir)}")',
                 f'ts_df <- read.csv("{r_escape_string(r_csv_name)}", sep=";", dec=".", stringsAsFactors=TRUE, check.names=FALSE)',
                 "summary(ts_df)",

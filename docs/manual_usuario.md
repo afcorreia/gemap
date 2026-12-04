@@ -1,4 +1,4 @@
-# Manual do Usuário — GEMAP SR1 (v0.23.0)
+# Manual do Usuário — GEMAP SR1 (v0.24.0)
 
 Este manual descreve o fluxo operacional completo do complemento **GEMAP SR1** no QGIS 3.34 LTR+ e QGIS 4.x, desde a preparação das imagens até a geração de gráficos, planilhas `.xlsx`, relatórios `.PDF` e scripts `.R`.
 

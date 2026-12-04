@@ -4,6 +4,15 @@ Todas as mudanças relevantes deste complemento são registradas neste arquivo, 
 
 ---
 
+## [0.24.0] — 2026-12-04
+
+### Adicionado
+- Integração oficial **GitHub ↔ Zenodo** com arquivo `.zenodo.json` e registro do DOI **`10.5281/zenodo.24841165`** no `README.md`, `CITATION.cff` e `metadata.txt`.
+- Registro institucional oficial do **GEMAP — Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisão** (CCA / Unioeste).
+- Inclusão dos identificadores **ORCID** das lideranças e equipes de Pós-Graduação e Graduação em Agronomia no `README.md`, `.zenodo.json` e pré-estrutura no `CITATION.cff` (para consolidação nominal na versão `0.5.0`).
+
+---
+
 ## [0.23.0] — 2026-12-04
 
 ### Adicionado

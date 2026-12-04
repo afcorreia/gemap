@@ -140,7 +140,7 @@ class ClassThresholdDialog(QDialog):
         parent=None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("Definir Limiares de Classe — GEMAP SR1 v0.23.0")
+        self.setWindowTitle("Definir Limiares de Classe — GEMAP SR1 v0.24.0")
         self.resize(540, 350)
         self.k_std = float(k_std)
         self.is_simulated = False
