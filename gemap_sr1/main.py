@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 import os
-from qgis.PyQt.QtCore import Qt
 try:
     from qgis.PyQt.QtGui import QAction, QIcon
 except ImportError:
@@ -9,6 +8,8 @@ except ImportError:
 from qgis.core import QgsApplication
 from .provider import GemapSR1Provider
 from .gui.main_dialog import GemapSR1DockWidget
+from .core.qt_compat import DOCK_AREA_RIGHT
+from .core.version import PLUGIN_TITLE
 
 
 class GemapSR1Plugin:
@@ -37,7 +38,7 @@ class GemapSR1Plugin:
 
         self.action = QAction(
             self._resolve_icon(),
-            "GEMAP SR1 v0.24.0 — Fluxo de Trabalho",
+            f"{PLUGIN_TITLE} — Fluxo de Trabalho",
             self.iface.mainWindow(),
         )
         self.action.setObjectName("gemap_sr1_toggle_dock")
@@ -78,7 +79,7 @@ class GemapSR1Plugin:
         if self.dock is None:
             self.dock = GemapSR1DockWidget(self.iface)
             self.dock.visibilityChanged.connect(self._on_dock_visibility)
-            self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
+            self.iface.addDockWidget(DOCK_AREA_RIGHT, self.dock)
 
         if checked:
             self.dock.show()

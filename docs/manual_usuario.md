@@ -1,6 +1,6 @@
-# Manual do Usuário — GEMAP SR1 (v0.24.0)
+# Manual do Usuário — GEMAP SR1 (v0.30.0)
 
-Este manual descreve o fluxo operacional completo do complemento **GEMAP SR1** no QGIS 3.34 LTR+ e QGIS 4.x, desde a preparação das imagens até a geração de gráficos, planilhas `.xlsx`, relatórios `.PDF` e scripts `.R`.
+Este manual descreve o fluxo operacional completo do complemento **GEMAP SR1** no QGIS 3.34 LTR+ e QGIS 4.x, desde a preparação das imagens e edição do croqui/talhões (`1A–1D`) até a geração do produto único **JSON canônico + PDF Cartográfico Multipáginas (300 DPI)** (com exportações `.xlsx` e `.R` opcionais).
 
 ---
 
@@ -8,9 +8,9 @@ Este manual descreve o fluxo operacional completo do complemento **GEMAP SR1** n
 
 O painel lateral encaixável (**GEMAP SR1 — Fluxo de Trabalho**) organiza toda a rotina em três blocos sequenciais:
 
-1. **Etapa 1 — Camadas, Parcelas e Bordadura:** escolha do tipo de fonte de entrada, delimitação ou importação das parcelas/talhões, data da imagem, recuo de bordadura métrico, Diagnóstico Pré-Voo e agrupamento de saídas.
-2. **Etapa 2 — Sensor, Perfil e Classificação:** seleção contextual de sensor/perfil, calibração interativa de limiares no histograma e abertura do **Assistente de Execução Contextual**.
-3. **Etapa 3 — Estatística Experimental e Relatórios:** análises `3A` (ANOVA DIC/DBC + Tukey), `3B` (Talhões sem ANOVA) e `3C` (Séries Temporais Multi-Datas + AACVV).
+1. **Etapa 1 — Camadas, Parcelas e Croqui (`1A–1D`):** escolha do tipo de fonte de entrada, delimitação ou importação das parcelas/talhões (`1A–1C`), **Editor Interativo `1D` de Croqui/Talhões**, data da imagem, recuo de bordadura métrico, Diagnóstico Pré-Voo e agrupamento de saídas.
+2. **Etapa 2 — Sensor, Perfil e Classificação:** seleção contextual de sensor/perfil, calibração interativa de limiares no histograma (incluindo conversão térmica para `°C` na ROI das parcelas) e abertura do **Assistente de Execução Contextual Assíncrono**.
+3. **Etapa 3 — Estatística Experimental e Relatórios:** análises `3A` (**DIC, DBC, DQL, Fatorial Duplo e Parcelas Subdivididas / Split-Plot** + Bartlett/Levene + Tukey-Kramer), `3B` (Talhões sem ANOVA) e `3C` (Séries Temporais Multi-Datas + AACVV), entregando **JSON canônico + PDF Cartográfico 300 DPI** (e `.xlsx`/`.R` opcionais).
 
 ---
 
@@ -24,11 +24,18 @@ O painel lateral encaixável (**GEMAP SR1 — Fluxo de Trabalho**) organiza toda
 | **Bandas Separadas / Sentinel-2 (`.SAFE`, `.zip` ou pasta)** | Pasta `.SAFE` descompactada, arquivo `.zip` direto do **Copernicus Browser** (lido via `/vsizip/` sem descompactar!) ou pasta com bandas soltas (Sentinel-2 `B02/B03/B04/B05/B08/B8A/SCL` ou drones Mavic 3M / MicaSense `MS_G/MS_R/MS_RE/MS_NIR`). | Descobre bandas pelo nome, extrai a data `DD/MM/AA` automaticamente, lê `<BOA_ADD_OFFSET>` em `MTD_MSIL2A.xml`, trava o sensor correto e monta um **Raster Virtual (`GDAL VRT`)** instantâneo sem duplicar dados em disco. |
 | **Índice / Raster Já Processado (`02D`)** | 1 ou múltiplos rasters analíticos contínuos já calculados externamente (`NDVI`, `NDRE`, `OSAVI`, `CHM`, `LAI`, etc.). | Infere o nome curto da variável pelo nome da camada, bloqueia imagens visuais RGB 8-bit usadas por engano, pula o recálculo de índice e classifica diretamente em 3 zonas compatíveis com a Etapa 3. |
 
-### 2.2 Delimitação de Parcelas e Recuo de Bordadura
-- **1A — 4 Cantos:** clique diretamente nos 4 vértices externos da área experimental no mapa (ordem sequencial `1 → 2 → 3 → 4`; `ESC` ou botão direito cancela) e informe nº de linhas (blocos), colunas e tratamentos.
+### 2.2 Delimitação de Parcelas, Talhões Comerciais e Editor `1D`
+- **Modo Dual (`Experimento` vs. `Talhões Comerciais`):** em `1A`, `1B` e `1C`, escolha se deseja criar uma malha experimental (`Plot_ID`, `Linha`, `Coluna`, `Bloco`, `Tratamento`, `Trat_Cod`, `Codigo`, `Area_ha`) ou uma camada de **Talhões Comerciais** (`Plot_ID`, `Talhao`, `Cultivar`, `Safra`, `Zona_Manejo`, `Area_ha`, `Codigo` — sem `Bloco`/`Tratamento`).
+- **1A — 4 Cantos:** clique diretamente nos 4 vértices externos da área experimental no mapa (ordem sequencial `1 → 2 → 3 → 4`; `ESC` ou botão direito cancela) e informe nº de linhas (blocos), colunas, tratamentos e semente reproduzível (`RANDOM_SEED`).
 - **1B — Dimensões:** gera a malha a partir de largura, comprimento, corredor/espaçamento, ângulo azimutal e ponto de origem.
-- **1C — Polígono:** importa ou subdivide uma camada poligonal existente (ideal para talhões comerciais ou contornos pré-existentes).
-- **Data da Imagem (`DD/MM/AA`):** exibida em formato brasileiro no painel e gravada automaticamente como `DDMMAA` nos nomes de arquivos e tabelas (ex.: `04/12/26` → `OSAVI_041226`).
+- **1C — Polígono:** importa ou subdivide uma camada poligonal existente. Quando **Subdividir** estiver desmarcado (inclusive para 1 único talhão comercial), preserva integralmente geometrias e atributos originais do usuário, adicionando apenas os campos padronizados ausentes e `Area_ha` geodésica.
+- **1D — Editor Interativo de Croqui / Talhões:** abra diretamente pela Etapa 1 para:
+  - Renomear códigos genéricos (`T01 → Dose_100kgN`) em lote ou célula a célula na **Matriz 2D colorida (`Linha × Coluna`)**, sincronizada com a seleção no mapa do QGIS;
+  - Ativar colunas `Fator_A` e `Fator_B` para experimentos **Fatoriais Duplos** ou **Parcelas Subdivididas (*Split-Plot*)**;
+  - Sortear croquis com semente reproduzível (DIC, DBC por linha/coluna, Quadrado Latino `DQL` ou Split-Plot) ou **colar diretamente do Excel (`Ctrl+V`)**;
+  - Alternar para o modo **Talhões Comerciais** e cadastrar `Talhao`, `Cultivar`, `Safra`, `Zona_Manejo` e `Area_ha`;
+  - Gravar de forma transacional preservando todas as colunas espectrais (`*_Med`, `*_IUD`, `FCV_Pct`, etc.) já extraídas!
+- **Data da Imagem (`DD/MM/AA`):** exibida em formato brasileiro no painel e gravada automaticamente como `DDMMAA` nos nomes de arquivos e tabelas (ex.: `08/12/26` → `OSAVI_081226`).
 - **Recuo de bordadura (m):** aplica um buffer negativo interno (ex.: `0,20 m` ou `0,50 m`) sem alterar o arquivo vetorial original. Mesmo quando o raster estiver em coordenadas geográficas (`EPSG:4326`/`4674`), o GEMAP reprojeta temporariamente as parcelas para a zona UTM métrica correspondente, aplica o recuo em metros e realinha ao raster.
 
 ### 2.3 Guia do Diagnóstico Pré-Voo (Pre-Flight QA)
@@ -75,18 +82,19 @@ Quando **Agrupar saídas no topo do projeto** estiver marcado (padrão), o GEMAP
 ```text
 Pasta_de_Resultados/
 ├── Rasters/
-│   ├── OSAVI_041226.tif        # GeoTIFF Float32 (compressão LZW, NoData = -9999)
-│   └── OSAVI_041226.qml        # Estilo RdYlGn (ou invertido para Termal/CWSI)
+│   ├── OSAVI_081226.tif        # GeoTIFF Float32 Tiled (LZW, BIGTIFF=IF_SAFER, NoData = -9999)
+│   └── OSAVI_081226.qml        # Estilo RdYlGn (ou invertido para Termal/CWSI)
 ├── Vetores/
-│   └── GEMAP_041226.gpkg       # GeoPackage único multi-tabela (com fallback _r2 se aberto no QGIS)
-│       ├── OSAVI_041226        # Tabela vetorial com atributos e rótulos formatados
-│       ├── GNDVI_041226
-│       └── Focos_Daninhas_041226 (quando 02C)
+│   └── GEMAP_081226.gpkg       # GeoPackage único multi-tabela (com fallback _r2 se aberto no QGIS)
+│       ├── OSAVI_081226        # Tabela vetorial com atributos e rótulos formatados
+│       ├── GNDVI_081226
+│       └── Focos_Daninhas_081226 (quando 02C)
 └── Relatorios/
-    ├── Planilha_Indices_Parcelas_041226.xlsx
-    ├── Relatorio_Estatistico_*.pdf
-    ├── *.png                   # Gráficos em 300 DPI
-    └── *.R                     # Script R reproduzível (ExpDes.pt)
+    ├── Relatorio_*.json        # Manifesto canônico estruturado (Schema 1.0 + SHA-256)
+    ├── Relatorio_*.pdf         # PDF Cartográfico Multipáginas 300 DPI (via QgsPrintLayout)
+    ├── *.png                   # Gráficos 300 DPI (motor thread-safe Figure/Agg)
+    ├── *.xlsx                  # [Opcional — desativado por padrão] Planilha estilizada OpenXML
+    └── *.R / *.csv             # [Opcional — desativado por padrão] Script R (ExpDes.pt)
 ```
 
 Na Árvore de Camadas do QGIS, um grupo exclusivo **`GEMAP SR1 — DD/MM/AA (...)`** é inserido no topo contendo os subgrupos **Vetores e Parcelas** e **Mapas Raster** (apenas a 1ª variável visível inicialmente para manter o mapa limpo e rápido).
@@ -96,9 +104,12 @@ Na Árvore de Camadas do QGIS, um grupo exclusivo **`GEMAP SR1 — DD/MM/AA (...
 | Coluna | Tipo | Descrição |
 | :--- | :--- | :--- |
 | `Plot_ID` | Inteiro | Identificador único sequencial da parcela ou talhão. |
-| `Bloco` | Texto | Identificador do bloco experimental (`B01`, `B02`, …). |
-| `Tratamento` | Texto | Identificador do tratamento (`T01`, `T02`, …). |
-| `Codigo` | Texto | Código composto `Bloco_Tratamento` (ex.: `B01_T03`). |
+| `Bloco` | Texto | Identificador do bloco experimental (`B01`, `B02`, …) — presente no modo Experimento. |
+| `Tratamento` / `Trat_Cod` | Texto | Nome real e código curto do tratamento (`T01`, `Dose_100kgN`, …) — modo Experimento. |
+| `Fator_A` / `Fator_B` | Texto | Níveis dos fatores A e B (Fatorial Duplo / Parcelas Subdivididas — configuráveis no Editor `1D`). |
+| `Talhao` / `Cultivar` / `Safra` / `Zona_Manejo` | Texto | Identificação comercial do talhão (presentes no modo Talhões Comerciais, sem `Bloco`/`Tratamento`). |
+| `Area_ha` | Real (ha) | Área geodésica/elipsoidal real da parcela ou talhão em hectares (`QgsDistanceArea`). |
+| `Codigo` | Texto | Código composto `P001_B01_T01` (Experimento) ou `TAL_001` (Talhão). |
 | `FCV_Pct` | Real (%) | Fração de Cobertura Vegetal dentro da parcela (presente quando a máscara de solo Otsu ou `CALC_FCV` está ativa). |
 | `Solo_Sup_Pct` | Real (%) | Percentual de solo exposto suprimido (`100 - FCV_Pct`). |
 | `<IDX>_Med` | Real | Média aritmética dos pixels válidos do índice/variável `<IDX>` na parcela. |
@@ -118,10 +129,16 @@ Na Árvore de Camadas do QGIS, um grupo exclusivo **`GEMAP SR1 — DD/MM/AA (...
 
 ---
 
-## 5. Etapa 3 — Estatística Experimental, Talhões e Séries Temporais
+## 5. Etapa 3 — Estatística Experimental, Talhões, Séries e Produto Único (`JSON + PDF Cartográfico`)
 
-- **3A — Parcelas Experimentais (ANOVA DIC / DBC — `03B`):** selecione a camada vetorial de resultados, informe colunas de *Tratamento* e *Bloco* (para DBC) e escolha o delineamento. Gera tabela ANOVA, Shapiro-Wilk, Teste de Tukey (5%) com letras exatas, boxplot/barras em 300 DPI, planilha `.xlsx`, relatório `.PDF` selecionável por checkbox e script `.R` (`ExpDes.pt`).
+- **3A — Parcelas Experimentais (`03B`):** assistente contextual que exibe somente os campos exigidos pelo delineamento escolhido:
+  - **DIC**, **DBC** (balanceado e desbalanceado MQO Tipo II), **Quadrado Latino (`DQL`)**, **Fatorial Duplo (`A × B` em DIC/DBC)** com desdobramento automático da interação e **Parcelas Subdivididas (*Split-Plot* em DIC/DBC)** com Erro A, Erro B e aproximação de Satterthwaite (1946).
+  - Calcula pressupostos completos (**Shapiro-Wilk**, **Bartlett** e **Levene pela mediana**) e **Tukey-Kramer** (`α = 5%` ou `1%`) com agrupamento exato de letras (**Piepho, 2004**).
 - **3B — Análise de Talhões Sem ANOVA (`03C`):**
-  - *Modo Dentro de Cada Talhão:* estatística descritiva completa, IQR, IUD%, distribuição nas 3 zonas e correlação de tendência espacial ($r_X$, $r_Y$) para `N = 1` ou `N ≥ 2` talhões.
-  - *Modo Entre Talhões:* compara 2 talhões via Teste *t* de Welch e Mann-Whitney U, ou 3+ talhões via Kruskal-Wallis com pós-teste par-a-par ajustado por Holm e letras.
-- **3C — Séries Temporais Multi-Datas (`03D`):** aponte para a pasta ou selecione os arquivos `.gpkg` de 2 ou mais datas (lê automaticamente tanto `.gpkg` individuais antigos quanto os GeoPackages multi-tabela `Vetores/GEMAP_<DDMMAA>.gpkg`). Calcula evolução por data, taxa diária ($\Delta/\text{dia}$), testes pareados (*t*/Wilcoxon) ou Friedman e **AACVV** (com ANOVA da AACVV quando houver delineamento experimental).
+  - *Modo Dentro de Cada Talhão:* estatística descritiva completa, IQR, IUD%, distribuição nas 3 zonas e correlação de tendência espacial ($r_X$, $r_Y$) para `N = 1` ou `N ≥ 2` talhões (prioriza automaticamente a coluna `Talhao` quando existente).
+  - *Modo Entre Talhões:* compara 2 talhões via Teste *t* de Welch ou Mann-Whitney U (escolha guiada por Shapiro-Wilk), ou 3+ talhões via Kruskal-Wallis com pós-teste par-a-par ajustado por Holm e letras.
+- **3C — Séries Temporais Multi-Datas (`03D`):** aponte para a pasta ou selecione os arquivos `.gpkg` de 2 ou mais datas (lê automaticamente tanto `.gpkg` individuais antigos quanto os GeoPackages multi-tabela `Vetores/GEMAP_<DDMMAA>.gpkg`). Calcula evolução por data, taxa diária ($\Delta/\text{dia}$), testes pareados (*t*/Wilcoxon) ou Friedman e **AACVV** (com ANOVA DIC/DBC da AACVV quando houver coluna `Tratamento` válida).
+- **Produto Único de Relatório (`JSON + PDF Cartográfico 300 DPI`):**
+  - Toda execução grava o manifesto **`Relatorio_*.json` (Schema 1.0)** com proveniência `SHA-256` e resultados auditáveis.
+  - No painel interativo (ou automaticamente marcando a opção), clique em **"Exportar PDF Cartográfico (300 DPI)"** para gerar um laudo multipáginas nativo via `QgsPrintLayout` (Página 1 A4 Paisagem com mapa temático, grade de coordenadas, seta norte, escala métrica, legenda e carimbo GEMAP/Unioeste; Páginas 2..N A4 Retrato com tabelas vetoriais e gráficos 300 DPI) ou em **"Abrir no Compositor de Impressão do QGIS"** para personalização visual fina.
+  - **Planilha `.xlsx` e Script `.R` (`ExpDes.pt`):** mantidos como **exportações opcionais (desativadas por padrão)** — podem ser ativadas antes da execução ou geradas sob demanda diretamente pelos botões opcionais do painel de relatório.

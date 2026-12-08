@@ -20,6 +20,12 @@ from .qt_compat import (
     make_temp_workspace,
     set_interpolated_color_ramp,
 )
+from .tile_engine import (
+    build_overviews_if_large,
+    create_optimized_geotiff,
+    get_geotiff_creation_options,
+    sample_raster_values,
+)
 
 try:
     import processing
@@ -46,9 +52,14 @@ except ImportError:
         pass
 
 try:
-    from scipy.ndimage import median_filter as sp_med, label as sp_label
+    from scipy.ndimage import (
+        find_objects as sp_find_objects,
+        label as sp_label,
+        median_filter as sp_med,
+    )
     HAS_SCIPY = True
 except ImportError:
+    sp_find_objects = None
     HAS_SCIPY = False
 
 
@@ -233,7 +244,7 @@ def clip_raster_by_mask_safe(raster_input, mask_gpkg, out_tif, context, feedback
         "cutlineDSName": mask_gpkg,
         "cropToCutline": True,
         "dstAlpha": True,
-        "creationOptions": ["COMPRESS=LZW"],
+        "creationOptions": ["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_SAFER"],
     }
     if px_w and px_h:
         warp_kwargs["xRes"] = px_w
@@ -315,8 +326,64 @@ def save_rdylgn_qml(tif_path, vmin, vmax, invert=False):
     rl.saveNamedStyle(qml)
 
 
+def compute_pixel_area_m2(ref_ds):
+    """Calcula a área real de 1 pixel em m², convertendo graus para metros em SRC geográfico (WGS84/SIRGAS)."""
+    if ref_ds is None:
+        return 0.0009
+    gt = ref_ds.GetGeoTransform()
+    if not gt:
+        return 0.0009
+    # Suporta rasters com ou sem rotação (gt[2]/gt[4])
+    px_x = math.hypot(float(gt[1]), float(gt[2]))
+    px_y = math.hypot(float(gt[4]), float(gt[5]))
+    if px_x <= 0.0 or px_y <= 0.0:
+        return 0.0009
+
+    wkt = ref_ds.GetProjection() or ""
+    if wkt.strip():
+        try:
+            srs = osr.SpatialReference()
+            srs.ImportFromWkt(wkt)
+            if srs.IsGeographic():
+                cols = max(1, int(ref_ds.RasterXSize))
+                rows = max(1, int(ref_ds.RasterYSize))
+                lat_c = float(gt[3]) + 0.5 * rows * float(gt[5]) + 0.5 * cols * float(gt[4])
+                lat_rad = math.radians(max(-89.5, min(89.5, lat_c)))
+                # Aproximação elipsoidal WGS84/GRS80 precisa para metros/grau
+                m_per_deg_lat = (
+                    111132.92
+                    - 559.82 * math.cos(2.0 * lat_rad)
+                    + 1.175 * math.cos(4.0 * lat_rad)
+                )
+                m_per_deg_lon = (
+                    111412.84 * math.cos(lat_rad)
+                    - 93.5 * math.cos(3.0 * lat_rad)
+                )
+                return max(1e-10, (px_x * max(1.0, m_per_deg_lon)) * (px_y * max(1.0, m_per_deg_lat)))
+        except Exception:
+            pass
+    return max(1e-10, px_x * px_y)
+
+
+def convert_thermal_array_to_celsius(raw_arr, conv_mode=0, scale_factor=1.0, offset_value=0.0, clamp_physical=True):
+    """Converte matriz termal bruta (Celsius, Centikelvin DJI, Decikelvin ou Linear) para °C (float32)."""
+    arr = np.asarray(raw_arr, dtype=np.float32)
+    cm = int(conv_mode)
+    if cm == 1:
+        tc = (arr / np.float32(100.0)) - np.float32(273.15)
+    elif cm == 2:
+        tc = (arr / np.float32(10.0)) - np.float32(273.15)
+    elif cm == 3:
+        tc = arr * np.float32(scale_factor) + np.float32(offset_value)
+    else:
+        tc = arr.copy()
+    if clamp_physical:
+        tc = np.where((tc < np.float32(-40.0)) | (tc > np.float32(120.0)), np.nan, tc).astype(np.float32)
+    return tc
+
+
 def otsu_thr(arr):
-    v = arr[np.isfinite(arr)]
+    v = sample_raster_values(arr, max_samples=250000)
     if v.size == 0:
         return 0.0
     p1, p99 = np.percentile(v, [1, 99])
@@ -437,7 +504,7 @@ def normalize_raw_bands(
     if not present_keys:
         return dict(raw_bands), 1.0
 
-    out = {k: (arr.astype(np.float32, copy=True) if arr is not None else None) for k, arr in raw_bands.items()}
+    out = {k: (arr.astype(np.float32, copy=False) if arr is not None else None) for k, arr in raw_bands.items()}
 
     # Quando não há banda alfa, mascara apenas pixels onde TODAS as bandas carregadas valem simultaneamente 0 (borda do ortomosaico)
     if not has_alpha_mask:
@@ -456,7 +523,7 @@ def normalize_raw_bands(
     p999_vals = []
     pos_p05_vals = []
     for k in int_keys:
-        finite_v = out[k][np.isfinite(out[k])]
+        finite_v = sample_raster_values(out[k], max_samples=250000)
         if finite_v.size > 0:
             max_vals.append(float(np.max(finite_v)))
             p999_vals.append(float(np.percentile(finite_v, 99.9)))
@@ -626,24 +693,49 @@ def prepare_clipped_raster_and_bands(
             raise QgsProcessingException("Não foi possível abrir o raster de trabalho.")
         total_bands = ds.RasterCount
 
+        # Detecção robusta da banda Alpha (recorte gdal.Warp ou ortofotos RGBA 4 bandas do WebODM/Metashape)
+        alpha_band_idx = None
+        for b_i in range(1, total_bands + 1):
+            try:
+                if ds.GetRasterBand(b_i).GetColorInterpretation() == gdal.GCI_AlphaBand:
+                    alpha_band_idx = b_i
+                    break
+            except Exception:
+                pass
+        if alpha_band_idx is None and clipped_with_alpha and total_bands > orig_bcount:
+            alpha_band_idx = total_bands
+
         alpha_mask = None
-        if clipped_with_alpha and total_bands > orig_bcount:
-            ab = ds.GetRasterBand(total_bands).ReadAsArray()
-            alpha_mask = ab > 0
+        if alpha_band_idx is not None:
+            ab = ds.GetRasterBand(alpha_band_idx).ReadAsArray()
+            if ab is not None:
+                alpha_mask = ab > 0
 
         raw_bands = {}
         band_dtypes = {}
         band_nums = {"R": br, "G": bg, "B": bb, "NIR": bnir, "RE": bre}
         for label_b, n in band_nums.items():
-            if n <= 0 or n > total_bands:
+            if n <= 0 or n > total_bands or (alpha_band_idx is not None and n == alpha_band_idx):
                 raw_bands[label_b] = None
                 continue
             b = ds.GetRasterBand(n)
             nd = b.GetNoDataValue()
-            a = b.ReadAsArray().astype(np.float32)
+            raw_a = b.ReadAsArray()
+            if raw_a is None:
+                raw_bands[label_b] = None
+                continue
             if nd is not None:
-                a = np.where(a == nd, np.nan, a)
-            if alpha_mask is not None:
+                if isinstance(nd, float) and math.isnan(nd):
+                    nd_mask = np.isnan(raw_a)
+                elif np.issubdtype(raw_a.dtype, np.floating):
+                    nd_mask = np.isclose(raw_a.astype(np.float64), float(nd), rtol=1e-6, atol=1e-7)
+                else:
+                    nd_mask = (raw_a == nd)
+                a = raw_a.astype(np.float32)
+                a[nd_mask] = np.nan
+            else:
+                a = raw_a.astype(np.float32)
+            if alpha_mask is not None and alpha_mask.shape == a.shape:
                 a = np.where(alpha_mask, a, np.nan)
             raw_bands[label_b] = a
             band_dtypes[label_b] = b.DataType
@@ -714,21 +806,25 @@ def prepare_clipped_raster_and_bands(
 
 def save_geotiff(path, arr, ref_ds, nd=-9999.0):
     R, C = arr.shape
-    ds = gdal.GetDriverByName("GTiff").Create(
-        path, C, R, 1, gdal.GDT_Float32, options=["COMPRESS=LZW"]
+    ds = create_optimized_geotiff(
+        path,
+        C,
+        R,
+        bands=1,
+        gdal_dtype=gdal.GDT_Float32,
+        ref_ds=ref_ds,
+        nodata=float(nd),
     )
-    ds.SetGeoTransform(ref_ds.GetGeoTransform())
-    ds.SetProjection(ref_ds.GetProjection())
     b = ds.GetRasterBand(1)
-    b.SetNoDataValue(float(nd))
     b.WriteArray(np.where(np.isfinite(arr), arr, nd).astype(np.float32))
     b.FlushCache()
     ds = None
+    build_overviews_if_large(path, min_dim=2048, resampling="AVERAGE")
 
 
 def classify_std_sieve(arr, k_std, fmode, m_sz, s_px, ref_ds, out_tif=None, manual_bounds=None):
-    w = med_flt(arr.copy(), m_sz) if (fmode in (0, 1) and m_sz > 1) else arr.copy()
-    v = w[np.isfinite(w)]
+    w = med_flt(arr.copy(), m_sz) if (fmode in (0, 1) and m_sz > 1) else arr
+    v = sample_raster_values(w, max_samples=250000)
     if v.size == 0:
         return np.zeros_like(w, dtype=np.uint8), 0.0, 1.0, 0.0, 1.0
     gm, gs = float(np.mean(v)), float(np.std(v))
@@ -761,16 +857,20 @@ def classify_std_sieve(arr, k_std, fmode, m_sz, s_px, ref_ds, out_tif=None, manu
         ds_mem = None
 
     if out_tif:
-        ds = gdal.GetDriverByName("GTiff").Create(
-            out_tif, C, R, 1, gdal.GDT_Byte, options=["COMPRESS=LZW"]
+        ds = create_optimized_geotiff(
+            out_tif,
+            C,
+            R,
+            bands=1,
+            gdal_dtype=gdal.GDT_Byte,
+            ref_ds=ref_ds,
+            nodata=0,
         )
-        ds.SetGeoTransform(ref_ds.GetGeoTransform())
-        ds.SetProjection(ref_ds.GetProjection())
         b_out = ds.GetRasterBand(1)
-        b_out.SetNoDataValue(0)
         b_out.WriteArray(cls)
         b_out.FlushCache()
         ds = None
+        build_overviews_if_large(out_tif, min_dim=2048, resampling="NEAREST")
 
     return cls, gm, gs, float(p2), float(p98)
 
@@ -787,15 +887,13 @@ def detect_and_count_weeds(
     layer_name="focos_daninhas",
     append_to_gpkg=False,
 ):
-    gt = ref_ds.GetGeoTransform()
-    px_w = abs(gt[1]) if gt else 0.03
-    px_h = abs(gt[5]) if gt else 0.03
-    px_area_cm2 = max(1e-8, px_w * px_h) * 10000.0
+    px_area_m2 = compute_pixel_area_m2(ref_ds)
+    px_area_cm2 = max(1e-8, px_area_m2 * 10000.0)
 
     min_px = max(1, int(math.ceil(float(min_cm2) / px_area_cm2)))
     max_px = max(min_px + 1, int((float(max_m2) * 10000.0) / px_area_cm2))
 
-    valid_vals = idx_arr[veg_mask & np.isfinite(idx_arr)]
+    valid_vals = sample_raster_values(idx_arr, max_samples=250000, valid_mask=veg_mask)
     weed_bool = np.zeros(idx_arr.shape, dtype=bool)
     if valid_vals.size > 0:
         med_v = float(np.median(valid_vals))
@@ -809,13 +907,13 @@ def detect_and_count_weeds(
         raw_lbl, raw_n = sp_label(weed_bool)
         if raw_n > 0:
             counts = np.bincount(raw_lbl.ravel())
-            curr_id = 0
-            for cid_lbl in range(1, len(counts)):
-                cnt = int(counts[cid_lbl])
-                if min_px <= cnt <= max_px:
-                    curr_id += 1
-                    labeled_arr[raw_lbl == cid_lbl] = curr_id
-            n_comp = curr_id
+            keep = (counts >= min_px) & (counts <= max_px)
+            keep[0] = False
+            n_comp = int(np.count_nonzero(keep))
+            if n_comp > 0:
+                lut = np.zeros(len(counts), dtype=np.int32)
+                lut[keep] = np.arange(1, n_comp + 1, dtype=np.int32)
+                labeled_arr = lut[raw_lbl]
     elif np.any(weed_bool):
         labeled_arr = weed_bool.astype(np.int32)
         n_comp = 1
@@ -934,12 +1032,13 @@ def export_plot_stats(
     else:
         grid, flist, plot_centers = rasterize_plots_grid(shape_layer, ref_ds)
 
-    gt = ref_ds.GetGeoTransform()
-    px_area_m2 = abs(gt[1] * gt[5]) if gt else 0.0009
+    px_area_m2 = compute_pixel_area_m2(ref_ds)
 
     weed_lbl_grid = None
     if weed_mask is not None and np.any(weed_mask):
         weed_lbl_grid, _ = sp_label(weed_mask.astype(bool)) if HAS_SCIPY else (weed_mask.astype(np.int32), 1)
+
+    plot_bboxes = sp_find_objects(grid) if (HAS_SCIPY and sp_find_objects is not None and grid.size > 0) else None
 
     out_f = QgsFields(shape_layer.fields())
     names = set(out_f.names())
@@ -999,7 +1098,13 @@ def export_plot_stats(
     weed_tracker = {"cont": [], "area": [], "pct": []}
 
     for bid, qf in flist:
-        pm = grid == bid
+        slc = None
+        if plot_bboxes is not None and 1 <= int(bid) <= len(plot_bboxes):
+            slc = plot_bboxes[int(bid) - 1]
+        if slc is not None:
+            pm = grid[slc] == bid
+        else:
+            pm = grid == bid
         tot_px_plot = int(np.sum(pm))
         at = list(qf.attributes())
         soil_pct_val = 0.0
@@ -1007,7 +1112,8 @@ def export_plot_stats(
         fcv_factor = 1.0
         if fcv_arr is not None:
             has_soil_col = True
-            fv = fcv_arr[pm]
+            fv_sub = fcv_arr[slc] if slc is not None else fcv_arr
+            fv = fv_sub[pm]
             fv = fv[np.isfinite(fv)]
             if fv.size > 0:
                 fcv_val = round(float(np.mean(fv)), 2)
@@ -1020,12 +1126,14 @@ def export_plot_stats(
         w_cnt_lbl = None
         w_pct_lbl = None
         if weed_mask is not None:
-            wm_p = weed_mask[pm]
+            wm_sub = weed_mask[slc] if slc is not None else weed_mask
+            wm_p = wm_sub[pm]
             w_px = int(np.sum(wm_p))
             w_area = round(w_px * px_area_m2, 4)
             w_pct = round((w_px * 100.0) / float(tot_px_plot), 2) if tot_px_plot > 0 else 0.0
             if weed_lbl_grid is not None:
-                sub_ids = weed_lbl_grid[pm]
+                wl_sub = weed_lbl_grid[slc] if slc is not None else weed_lbl_grid
+                sub_ids = wl_sub[pm]
                 w_cnt = len([int(x) for x in np.unique(sub_ids) if x > 0])
             else:
                 w_cnt = 1 if w_px > 0 else 0
@@ -1038,7 +1146,8 @@ def export_plot_stats(
 
         lbl_entries = []
         for m, (ca, cla) in metrics.items():
-            pv = ca[pm]
+            ca_sub = ca[slc] if slc is not None else ca
+            pv = ca_sub[pm]
             pv = pv[np.isfinite(pv)]
             if pv.size > 0:
                 v_med = round(float(np.mean(pv)), 4)
@@ -1063,7 +1172,8 @@ def export_plot_stats(
             else:
                 st = [None] * (8 if adv_metrics else 5)
 
-            pc = cla[pm]
+            cla_sub = cla[slc] if slc is not None else cla
+            pc = cla_sub[pm]
             pc = pc[pc > 0]
             if pc.size > 0:
                 pr = [round(float(np.sum(pc == c)) * 100.0 / float(pc.size), 2) for c in (1, 2, 3)]
@@ -1145,6 +1255,13 @@ def export_plot_stats(
             out_xlsx += ".xlsx"
         write_native_xlsx(out_xlsx, headers, xlsx_rows, sum_headers, sum_rows)
 
+    return {
+        "n_plots": len(flist),
+        "headers": headers,
+        "summary_headers": sum_headers,
+        "summary_rows": sum_rows,
+    }
+
 
 def export_single_metric_plot_stats(
     shape_layer,
@@ -1197,15 +1314,57 @@ def _sanitize_index_token(raw_prefix):
     return cleaned or "INDICE"
 
 
+_REPORT_STRIP_PREFIXES = (
+    "Relatorio_Serie_Temporal_",
+    "Relatorio_Estatistico_",
+    "Relatorio_Experimental_",
+    "Relatorio_Talhoes_",
+    "Relatorio_Extracao_",
+    "Laudo_Agronomico_",
+    "Planilha_Indices_Parcelas_",
+    "Planilha_Indices_Prontos_",
+    "Planilha_Termal_Parcelas_",
+    "Planilha_Plantas_Daninhas_",
+    "Planilha_Daninhas_Parcelas_",
+    "Planilha_Pronto_Parcelas_",
+    "Planilha_",
+    "Parcelas_",
+)
+
+_REPORT_STRIP_TAGS = (
+    "_Dentro_Talhoes",
+    "_Entre_Talhoes",
+)
+
+
+def _strip_report_prefixes(raw_name):
+    txt = str(raw_name or "").strip()
+    changed = True
+    while changed:
+        changed = False
+        for pref in _REPORT_STRIP_PREFIXES:
+            if txt.lower().startswith(pref.lower()):
+                txt = txt[len(pref):].lstrip("_")
+                changed = True
+    for tag in _REPORT_STRIP_TAGS:
+        txt = _re.sub(_re.escape(tag), "", txt, flags=_re.IGNORECASE)
+    return txt.strip("_")
+
+
 def parse_layer_index_and_date(layer_name, fallback_date=""):
-    """Extrai o nome do índice (sanitizado) e a data DDMMAA a partir do nome da camada."""
-    clean = os.path.splitext(str(layer_name or "").strip())[0]
+    """Extrai o nome do índice (sanitizado, sem duplicação de prefixos) e a data DDMMAA."""
+    clean = os.path.splitext(os.path.basename(str(layer_name or "").strip()))[0]
+    clean = _strip_report_prefixes(clean)
+    m_span = _re.search(r"_(\d{6}_a_\d{6})$", clean)
+    if m_span:
+        prefix = _strip_report_prefixes(clean[:m_span.start(0)])
+        return _sanitize_index_token(prefix), m_span.group(1)
     m = _re.match(r"^([A-Za-z0-9]+)_(\d{6})$", clean)
     if m:
         return _sanitize_index_token(m.group(1)), m.group(2)
     m2 = _re.search(r"_(\d{6})$", clean)
     if m2:
-        prefix = clean[:m2.start(0)].replace("Parcelas_", "").strip("_")
+        prefix = _strip_report_prefixes(clean[:m2.start(0)])
         return _sanitize_index_token(prefix), m2.group(1)
-    prefix = clean.replace("Parcelas_", "").strip("_")
+    prefix = _strip_report_prefixes(clean)
     return _sanitize_index_token(prefix), normalize_img_date_ddmmaa(fallback_date)

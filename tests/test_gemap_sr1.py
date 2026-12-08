@@ -765,14 +765,15 @@ def test_qgis4_classfactory_initgui_and_provider_lifecycle(qgis_app):
 
     plugin.toggle_dock(True)
     assert plugin.dock is not None
-    assert "v0.24.0" in plugin.dock.windowTitle()
+    assert "v0.30.0" in plugin.dock.windowTitle()
 
     zenodo_json = os.path.join(WORKSPACE, ".zenodo.json")
     if os.path.isfile(zenodo_json):
         import json
         with open(zenodo_json, "r", encoding="utf-8") as fh:
             zdata = json.load(fh)
-        assert zdata["version"] == "0.24.0"
+        assert zdata["version"] == "0.30.0"
+        assert len(zdata["creators"]) == 11
         assert "Geoprocessamento, Meio Ambiente e Agricultura de Precisão" in zdata["creators"][0]["affiliation"]
 
     plugin.unload()
@@ -1116,3 +1117,1071 @@ def test_contextual_execution_dialog_visibility_qgis4(qgis_app, tmp_path):
     assert p_rd["METRIC_NAME"] == "CWSI" and p_rd["INVERT_COLOR_RAMP"] is True
 
 
+
+
+# ---------------------------------------------------------------------------
+# Novos testes v0.30.0: Fundação P0, Delineamentos, Editor 1D, JSON + PDF Cartográfico
+# ---------------------------------------------------------------------------
+
+def _write_rich_gpkg(path, rows_dicts, epsg=32721, layer_name="parcelas"):
+    drv = ogr.GetDriverByName("GPKG")
+    path_s = str(path)
+    if os.path.exists(path_s):
+        drv.DeleteDataSource(path_s)
+    ds = drv.CreateDataSource(path_s)
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(int(epsg))
+    if hasattr(osr, "OAMS_TRADITIONAL_GIS_ORDER"):
+        srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    lyr = ds.CreateLayer(layer_name, srs, ogr.wkbPolygon)
+
+    sample = rows_dicts[0]
+    field_keys = [k for k in sample.keys() if k != "_rect"]
+    for k in field_keys:
+        v = sample[k]
+        if isinstance(v, bool) or isinstance(v, int):
+            lyr.CreateField(ogr.FieldDefn(k, ogr.OFTInteger))
+        elif isinstance(v, float):
+            lyr.CreateField(ogr.FieldDefn(k, ogr.OFTReal))
+        else:
+            lyr.CreateField(ogr.FieldDefn(k, ogr.OFTString))
+
+    for i, row in enumerate(rows_dicts):
+        x0, y0, x1, y1 = row.get("_rect", (780000.0 + (i % 5) * 4.0, 7280000.0 - (i // 5) * 4.0, 780003.5 + (i % 5) * 4.0, 7280003.5 - (i // 5) * 4.0))
+        ring = ogr.Geometry(ogr.wkbLinearRing)
+        for px, py in [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]:
+            ring.AddPoint(px, py)
+        poly = ogr.Geometry(ogr.wkbPolygon)
+        poly.AddGeometry(ring)
+        ft = ogr.Feature(lyr.GetLayerDefn())
+        for k in field_keys:
+            ft.SetField(k, row[k])
+        ft.SetGeometry(poly)
+        lyr.CreateFeature(ft)
+    ds = None
+
+
+def test_v030_version_and_orcid_11_authors_parity():
+    import configparser
+    import json
+    from gemap_sr1.core.version import PLUGIN_VERSION, ZENODO_DOI
+
+    assert PLUGIN_VERSION == "0.30.0"
+    assert ZENODO_DOI == "10.5281/zenodo.24841165"
+
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read(os.path.join(PLUGIN_DIR, "metadata.txt"), encoding="utf-8")
+    assert cfg["general"]["version"].strip() == "0.30.0"
+
+    expected_members = [
+        ("0000-0001-8020-5425", "Corrêia"),
+        ("0000-0003-3287-5031", "Moriyama"),
+        ("0009-0006-9870-9203", "Pansera Cardoso"),
+        ("0009-0000-0160-6483", "Okano"),
+        ("0000-0001-7172-2332", "Alves Ferreira"),
+        ("0009-0001-3544-7449", "Gulela"),
+        ("0009-0000-9228-7093", "Maquivatihe"),
+        ("0009-0009-4896-4662", "Moreno"),
+        ("0009-0004-9533-6507", "Dos Santos Bruch"),
+        ("0009-0006-5308-0755", "Plantikow Frank"),
+        ("0009-0005-8540-7946", "Wachholz"),
+    ]
+
+    with open(os.path.join(WORKSPACE, ".zenodo.json"), "r", encoding="utf-8") as fh:
+        zdata = json.load(fh)
+    assert zdata["version"] == "0.30.0"
+    assert len(zdata["creators"]) == 11
+    z_by_orcid = {c["orcid"]: c["name"] for c in zdata["creators"]}
+    for oid, fam in expected_members:
+        assert oid in z_by_orcid and fam in z_by_orcid[oid]
+
+    cff_txt = open(os.path.join(WORKSPACE, "CITATION.cff"), "r", encoding="utf-8").read()
+    assert 'version: "0.30.0"' in cff_txt
+    readme_txt = open(os.path.join(WORKSPACE, "README.md"), "r", encoding="utf-8").read()
+    assert "0.30.0" in readme_txt
+    for oid, fam in expected_members:
+        assert oid in cff_txt and fam in cff_txt
+        assert oid in readme_txt and fam in readme_txt
+
+
+def test_v030_icon_high_res_and_no_pyplot_imports():
+    icon_p = os.path.join(PLUGIN_DIR, "resources", "icon.png")
+    assert os.path.isfile(icon_p) and os.path.getsize(icon_p) > 4000
+
+    for pyf in sorted(glob.glob(os.path.join(PLUGIN_DIR, "**", "*.py"), recursive=True)):
+        src = open(pyf, "r", encoding="utf-8").read()
+        tree = ast.parse(src, filename=pyf)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for al in node.names:
+                    assert "pyplot" not in al.name, f"pyplot import found in {pyf}"
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert "pyplot" not in mod, f"pyplot import found in {pyf}"
+                for al in node.names:
+                    assert al.name != "pyplot", f"pyplot import found in {pyf}"
+
+
+def test_v030_tile_engine_geotiff_tiled_lzw_and_sampling(tmp_path):
+    from gemap_sr1.core.tile_engine import (
+        create_optimized_geotiff,
+        iter_raster_windows,
+        sample_raster_values,
+    )
+
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(32721)
+    ref_p = str(tmp_path / "ref_tile.tif")
+    ref_ds = gdal.GetDriverByName("GTiff").Create(ref_p, 300, 280, 1, gdal.GDT_Float32)
+    ref_ds.SetGeoTransform((780000.0, 0.05, 0.0, 7280000.0, 0.0, -0.05))
+    ref_ds.SetProjection(srs.ExportToWkt())
+    ref_ds.GetRasterBand(1).WriteArray(np.ones((280, 300), dtype=np.float32))
+    ref_ds.FlushCache()
+
+    out_tif = str(tmp_path / "tiled_out.tif")
+    arr = np.linspace(0.1, 0.9, 280 * 300, dtype=np.float32).reshape(280, 300)
+    ds_out = create_optimized_geotiff(out_tif, 300, 280, bands=1, gdal_dtype=gdal.GDT_Float32, ref_ds=ref_ds, nodata=-9999.0)
+    ds_out.GetRasterBand(1).WriteArray(arr)
+    ds_out.FlushCache()
+    ds_out = None
+    ref_ds = None
+
+    ds = gdal.Open(out_tif)
+    assert ds is not None
+    struct_md = ds.GetMetadata("IMAGE_STRUCTURE") or {}
+    assert struct_md.get("COMPRESSION", "").upper() == "LZW"
+    bx, by = ds.GetRasterBand(1).GetBlockSize()
+    assert bx == 256 and by == 256
+
+    wins = list(iter_raster_windows(ds.RasterXSize, ds.RasterYSize, tile_size=128))
+    assert sum(w[6] * w[7] for w in wins) == 300 * 280
+    samp = sample_raster_values(arr, max_samples=5000)
+    assert 1000 <= samp.size <= 6000
+    ds = None
+
+
+def test_v030_geodesic_pixel_area_epsg4326_and_rotated_gt(tmp_path):
+    from gemap_sr1.core.raster_ops import compute_pixel_area_m2
+
+    # 1. Raster geográfico EPSG:4326 em Marechal Cândido Rondon (-24.55 lat, -54.05 lon)
+    geo_tif = str(tmp_path / "geo_4326.tif")
+    _write_test_tif(
+        geo_tif,
+        np.ones((20, 20), dtype=np.float32),
+        gt=(-54.05, 0.0001, 0.0, -24.55, 0.0, -0.0001),
+        epsg=4326,
+    )
+    ds_g = gdal.Open(geo_tif)
+    px_area = compute_pixel_area_m2(ds_g)
+    ds_g = None
+    # ~11.1m x 10.1m ≈ 112 m² (nunca 1e-8 deg²!)
+    assert 95.0 < px_area < 130.0
+
+    # 2. Raster UTM rotacionado 45 graus com escala 0.10 m -> área = 0.01 m²
+    rot_tif = str(tmp_path / "rot_utm.tif")
+    d = 0.10 / math.sqrt(2.0)
+    _write_test_tif(
+        rot_tif,
+        np.ones((10, 10), dtype=np.float32),
+        gt=(780000.0, d, d, 7280000.0, d, -d),
+        epsg=32721,
+    )
+    ds_r = gdal.Open(rot_tif)
+    assert math.isclose(compute_pixel_area_m2(ds_r), 0.01, rel_tol=1e-4)
+    ds_r = None
+
+
+def test_v030_weeds_epsg4326_geodesic_and_lut(tmp_path):
+    # Pixels ~0.000001 deg (~0.10 m => ~0.01 m² = 100 cm²/px); bloco 4x4 = 1600 cm² (dentro de 50 cm²..2 m²)
+    geo_tif = str(tmp_path / "weeds_4326.tif")
+    _write_test_tif(
+        geo_tif,
+        np.full((24, 24), 0.2, dtype=np.float32),
+        gt=(-54.05, 0.000001, 0.0, -24.55, 0.0, -0.000001),
+        epsg=4326,
+    )
+    ds = gdal.Open(geo_tif)
+    arr_w = np.full((24, 24), 0.2, dtype=np.float32)
+    arr_w[6:10, 6:10] = 0.85
+    out_gpkg = str(tmp_path / "weeds_geo.gpkg")
+    w_mask, out_p = detect_and_count_weeds(arr_w, np.ones((24, 24), dtype=bool), ds, out_gpkg, min_cm2=50.0, max_m2=2.0, ctx=None, fb=None)
+    ds = None
+    assert os.path.exists(out_p)
+    assert int(np.sum(w_mask)) == 16
+
+
+def test_v030_export_plot_stats_find_objects_no_xlsx(qgis_app, tmp_path):
+    from qgis.core import QgsVectorLayer
+    from gemap_sr1.core.raster_ops import export_plot_stats
+
+    gt = (780000.0, 0.1, 0.0, 7280000.0, 0.0, -0.1)
+    tif = str(tmp_path / "idx_zonal.tif")
+    arr = np.full((20, 20), 0.5, dtype=np.float32)
+    arr[:, 10:] = 0.8
+    _write_test_tif(tif, arr, gt=gt, epsg=32721)
+    gpkg_in = tmp_path / "plots_in.gpkg"
+    _write_test_polygon_gpkg(
+        gpkg_in,
+        [(780000.0, 7279998.0, 780001.0, 7280000.0), (780001.0, 7279998.0, 780002.0, 7280000.0)],
+        epsg=32721,
+    )
+    vl = QgsVectorLayer(str(gpkg_in), "plots", "ogr")
+    ds = gdal.Open(tif)
+    cls_a = np.where(arr > 0.65, 3, 2).astype(np.uint8)
+    out_gpkg = str(tmp_path / "plots_out.gpkg")
+    summary = export_plot_stats(vl, out_gpkg, None, ds, {"NDVI": (arr, cls_a)}, adv_metrics=True)
+    ds = None
+    assert summary["n_plots"] == 2
+    assert len(summary["summary_rows"]) >= 1
+    assert os.path.exists(out_gpkg)
+    assert not any(fn.endswith(".xlsx") for fn in os.listdir(tmp_path))
+
+
+def test_v030_thermal_celsius_conversion_and_histogram_roi(qgis_app, tmp_path):
+    from qgis.core import QgsRasterLayer, QgsVectorLayer
+    from gemap_sr1.core.raster_ops import convert_thermal_array_to_celsius
+    from gemap_sr1.gui.threshold_dialog import ClassThresholdDialog
+
+    ck = np.array([29815.0, 30315.0, 500.0], dtype=np.float32)
+    tc = convert_thermal_array_to_celsius(ck, conv_mode=1)
+    assert math.isclose(float(tc[0]), 25.0, abs_tol=1e-3)
+    assert math.isclose(float(tc[1]), 30.0, abs_tol=1e-3)
+    assert np.isnan(tc[2])  # -268.15 C descartado
+
+    dk = np.array([3000.0], dtype=np.float32)
+    assert math.isclose(float(convert_thermal_array_to_celsius(dk, conv_mode=2)[0]), 26.85, abs_tol=1e-2)
+    assert math.isclose(float(convert_thermal_array_to_celsius(np.array([10.0]), conv_mode=3, scale_factor=2.0, offset_value=5.0)[0]), 25.0, abs_tol=1e-3)
+
+    gt = (780000.0, 0.1, 0.0, 7280000.0, 0.0, -0.1)
+    th_tif = tmp_path / "th_ck_roi.tif"
+    arr = np.full((30, 30), 31515, dtype=np.uint16)  # 42°C fora da ROI
+    arr[5:15, 5:15] = 29915  # 26°C dentro da ROI
+    _write_test_tif(th_tif, arr, gt=gt, epsg=32721, dtype=gdal.GDT_UInt16)
+    roi_gpkg = tmp_path / "roi.gpkg"
+    _write_test_polygon_gpkg(roi_gpkg, [(780000.5, 7279998.5, 780001.5, 7279999.5)], epsg=32721)
+
+    rl = QgsRasterLayer(str(th_tif), "th_ck_roi")
+    vl = QgsVectorLayer(str(roi_gpkg), "roi", "ogr")
+    dlg = ClassThresholdDialog(
+        raster_layer=rl, profile_code=8, thermal_conv_mode=1, shape_layer=vl
+    )
+    # Histograma deve estar em Celsius (~26°C na ROI), nunca em ~30000 DN!
+    assert 20.0 <= dlg.mean_v <= 32.0
+
+
+def test_v030_parse_layer_index_and_date_strips_report_prefixes():
+    idx1, dt1 = parse_layer_index_and_date("Relatorio_Talhoes_OSAVI_Dentro_Talhoes_081226")
+    assert idx1 == "OSAVI" and dt1 == "081226"
+    idx2, dt2 = parse_layer_index_and_date("Planilha_NDVI_081226.xlsx")
+    assert idx2 == "NDVI" and dt2 == "081226"
+    idx3, dt3 = parse_layer_index_and_date("Parcelas_EXGR_081226")
+    assert idx3 == "EXGR" and dt3 == "081226"
+
+
+def test_v030_cooperative_cancellation_02a(qgis_app, tmp_path):
+    from qgis.core import QgsProcessingContext, QgsProcessingException, QgsProcessingFeedback, QgsProject, QgsRasterLayer
+    from gemap_sr1.processing.algorithms import GemapUnifiedPipelineAlgorithm
+
+    rgb_tif = tmp_path / "cancel_rgb.tif"
+    _write_test_tif(
+        rgb_tif,
+        [np.full((20, 20), 80, dtype=np.uint8), np.full((20, 20), 170, dtype=np.uint8), np.full((20, 20), 60, dtype=np.uint8)],
+        gt=(780000.0, 0.05, 0.0, 7280000.0, 0.0, -0.05),
+        epsg=32721,
+        dtype=gdal.GDT_Byte,
+    )
+    rl = QgsRasterLayer(str(rgb_tif), "cancel_rgb")
+    fb = QgsProcessingFeedback()
+    fb.cancel()
+    ctx = QgsProcessingContext()
+    ctx.setProject(QgsProject.instance())
+    alg = GemapUnifiedPipelineAlgorithm()
+    alg.initAlgorithm({})
+    with pytest.raises(QgsProcessingException):
+        alg.processAlgorithm(
+            {"INPUT_RASTER": rl, "CALC_EXGR": True, "OUTPUT_FOLDER": str(tmp_path / "out_cancel")},
+            ctx,
+            fb,
+        )
+
+
+def test_v030_dql_latin_square_balanced_and_unbalanced():
+    from gemap_sr1.core.stats_ops import run_latin_square_anova
+
+    # 4x4 Quadrado Latino clássico com efeito forte de tratamento + linha + coluna
+    sq = [
+        ["T1", "T2", "T3", "T4"],
+        ["T2", "T3", "T4", "T1"],
+        ["T3", "T4", "T1", "T2"],
+        ["T4", "T1", "T2", "T3"],
+    ]
+    t_eff = {"T1": 10.0, "T2": 14.0, "T3": 20.0, "T4": 26.0}
+    r_eff = [0.0, 1.5, -1.0, 0.5]
+    c_eff = [-0.8, 0.4, 0.9, -0.5]
+    noise = [
+        [0.1, -0.2, 0.15, -0.05],
+        [-0.1, 0.2, -0.1, 0.0],
+        [0.05, -0.1, 0.1, -0.05],
+        [-0.05, 0.1, -0.15, 0.1],
+    ]
+    recs = []
+    for r in range(4):
+        for c in range(4):
+            t = sq[r][c]
+            y = t_eff[t] + r_eff[r] + c_eff[c] + noise[r][c]
+            recs.append({"Linha": r + 1, "Coluna": c + 1, "Tratamento": t, "Prod": y})
+
+    res = run_latin_square_anova(recs, "Prod", "Tratamento", "Linha", "Coluna", alpha=0.05)
+    assert res is not None and res["design"] == "DQL"
+    assert res["df_treat"] == 3 and res["df_row"] == 3 and res["df_col"] == 3 and res["df_err"] == 6 and res["df_total"] == 15
+    assert res["p_treat"] < 0.0001
+    assert res["letters"]["T4"] == "a" and res["letters"]["T3"] == "b" and res["letters"]["T2"] == "c" and res["letters"]["T1"] == "d"
+    assert 0.0 <= res["bartlett_p"] <= 1.0 and 0.0 <= res["levene_p"] <= 1.0
+
+    # Desbalanceado (perda de 1 parcela) -> MQO Tipo II
+    res_unb = run_latin_square_anova(recs[:-1], "Prod", "Tratamento", "Linha", "Coluna")
+    assert res_unb is not None and res_unb["df_err"] == 5 and res_unb["p_treat"] < 0.001
+
+
+def test_v030_factorial2_dic_and_dbc_additive_and_interaction():
+    from gemap_sr1.core.stats_ops import run_factorial2_anova
+
+    # 1. Sem interação (aditivo 2x3 em DBC, 3 blocos)
+    recs_add = []
+    a_eff = {"A1": 10.0, "A2": 18.0}
+    b_eff = {"B1": 0.0, "B2": 4.0, "B3": 8.0}
+    bl_eff = {"BL1": -1.0, "BL2": 0.0, "BL3": 1.0}
+    rng = np.random.default_rng(123)
+    for bl, bv in bl_eff.items():
+        for a, av in a_eff.items():
+            for b, bfv in b_eff.items():
+                recs_add.append({"Bloco": bl, "Fator_A": a, "Fator_B": b, "Y": av + bfv + bv + float(rng.normal(0, 0.25))})
+
+    res_dbc = run_factorial2_anova(recs_add, "Y", "Fator_A", "Fator_B", block_col="Bloco", design_mode=1)
+    assert res_dbc["design"] == "FATORIAL_DBC"
+    assert res_dbc["p_a"] < 0.001 and res_dbc["p_b"] < 0.001
+    assert res_dbc["interaction_significant"] is False
+    assert res_dbc["marginal_a"]["letters"]["A2"] == "a" and res_dbc["marginal_a"]["letters"]["A1"] == "b"
+
+    res_dic = run_factorial2_anova(recs_add, "Y", "Fator_A", "Fator_B", block_col=None, design_mode=0)
+    assert res_dic["design"] == "FATORIAL_DIC" and res_dic["df_block"] == 0
+
+    # 2. Com interação forte (crossover A x B) -> desdobramento automático (minúsculas coluna, MAIÚSCULAS linha)
+    recs_int = []
+    cell_mu = {("A1", "B1"): 10.0, ("A1", "B2"): 25.0, ("A2", "B1"): 26.0, ("A2", "B2"): 11.0}
+    for bl, bv in bl_eff.items():
+        for (a, b), mu in cell_mu.items():
+            recs_int.append({"Bloco": bl, "Fator_A": a, "Fator_B": b, "Y": mu + bv + float(rng.normal(0, 0.2))})
+
+    res_i = run_factorial2_anova(recs_int, "Y", "Fator_A", "Fator_B", block_col="Bloco", design_mode=1)
+    assert res_i["interaction_significant"] is True and res_i["p_ab"] < 0.0001
+    assert res_i["unfolding"] is not None
+    # Em B1: A2 > A1 ('a' vs 'b'); Em A1: B2 > B1 ('A' vs 'B')
+    assert res_i["cell_means"]["A2 | B1"]["letter_col"] == "a"
+    assert res_i["cell_means"]["A1 | B1"]["letter_col"] == "b"
+    assert res_i["cell_means"]["A1 | B2"]["letter_row"] == "A"
+    assert res_i["cell_means"]["A1 | B1"]["letter_row"] == "B"
+
+
+def test_v030_splitplot_dic_and_dbc_satterthwaite():
+    from gemap_sr1.core.stats_ops import run_splitplot_anova
+
+    rng = np.random.default_rng(77)
+    recs = []
+    wp_mu = {("Irrig", "N0"): 20.0, ("Irrig", "N1"): 35.0, ("Irrig", "N2"): 45.0, ("Sequeiro", "N0"): 18.0, ("Sequeiro", "N1"): 21.0, ("Sequeiro", "N2"): 22.0}
+    for bl_i, bl in enumerate(["B1", "B2", "B3", "B4"]):
+        bl_shift = (bl_i - 1.5) * 1.2
+        for a in ("Irrig", "Sequeiro"):
+            wp_noise = float(rng.normal(0, 0.8))  # erro de parcela (Erro A)
+            for b in ("N0", "N1", "N2"):
+                sub_noise = float(rng.normal(0, 0.25))  # erro de subparcela (Erro B)
+                recs.append({"Bloco": bl, "Fator_A": a, "Fator_B": b, "Y": wp_mu[(a, b)] + bl_shift + wp_noise + sub_noise})
+
+    res_dbc = run_splitplot_anova(recs, "Y", "Fator_A", "Fator_B", "Bloco", design_mode=1, alpha=0.05)
+    assert res_dbc["design"] == "SPLITPLOT_DBC"
+    assert res_dbc["df_block"] == 3 and res_dbc["df_a"] == 1 and res_dbc["df_err_a"] == 3
+    assert res_dbc["df_b"] == 2 and res_dbc["df_ab"] == 2 and res_dbc["df_err_b"] == 12
+    assert res_dbc["interaction_significant"] is True
+    assert res_dbc["cv_a_pct"] > 0 and res_dbc["cv_b_pct"] > 0
+
+    # Validação exata da fórmula de Satterthwaite (1946) com b = 3
+    b_lv = 3
+    exp_ms = (res_dbc["ms_err_a"] + (b_lv - 1) * res_dbc["ms_err_b"]) / float(b_lv)
+    exp_df = ((res_dbc["ms_err_a"] + (b_lv - 1) * res_dbc["ms_err_b"]) ** 2) / (
+        (res_dbc["ms_err_a"] ** 2) / res_dbc["df_err_a"]
+        + (((b_lv - 1) * res_dbc["ms_err_b"]) ** 2) / res_dbc["df_err_b"]
+    )
+    assert math.isclose(res_dbc["satterthwaite_ms"], exp_ms, rel_tol=1e-6)
+    assert math.isclose(res_dbc["satterthwaite_df"], exp_df, rel_tol=1e-6)
+
+    res_dic = run_splitplot_anova(recs, "Y", "Fator_A", "Fator_B", "Bloco", design_mode=0, alpha=0.05)
+    assert res_dic["design"] == "SPLITPLOT_DIC" and res_dic["df_block"] == 0 and res_dic["df_err_a"] == 6
+
+
+def test_v030_tukey_kramer_alpha_001_and_expdes_r_commands():
+    from gemap_sr1.core.stats_ops import assign_tukey_kramer_letters, build_expdes_r_commands
+
+    means = {"T1": 20.0, "T2": 15.0, "T3": 10.0}
+    ns = {"T1": 5, "T2": 3, "T3": 4}
+    lets_05, hsd_05 = assign_tukey_kramer_letters(["T1", "T2", "T3"], means, ns, ms_err=4.0, df_err=9, alpha=0.05)
+    lets_01, hsd_01 = assign_tukey_kramer_letters(["T1", "T2", "T3"], means, ns, ms_err=4.0, df_err=9, alpha=0.01)
+    assert hsd_01 > hsd_05
+    assert lets_05["T1"] == "a" and lets_05["T3"] != lets_05["T1"]
+
+    cols = ["Tratamento", "Bloco", "Linha", "Coluna", "Fator_A", "Fator_B", "NDVI_Med"]
+    expected_fns = {0: "dic(", 1: "dbc(", 2: "dql(", 3: "fat2.dic(", 4: "fat2.dbc(", 5: "psub2.dic(", 6: "psub2.dbc("}
+    for code, fn_tok in expected_fns.items():
+        cmds = build_expdes_r_commands(code, ["NDVI_Med"], cols, alpha=0.01)
+        assert len(cmds) == 1 and fn_tok in cmds[0] and "sigT=0.01" in cmds[0]
+
+
+def test_v030_01c_single_polygon_no_subdivide_and_01a_seeded_talhao_qgis4(qgis_app, tmp_path):
+    from qgis.core import QgsCoordinateReferenceSystem, QgsProcessingContext, QgsProcessingFeedback, QgsProject, QgsVectorLayer
+    from gemap_sr1.processing.algorithms import GemapFieldShape4PtsAlgorithm, GemapFieldShapePolyAlgorithm
+
+    proj = QgsProject.instance()
+    proj.setCrs(QgsCoordinateReferenceSystem.fromEpsgId(32721))
+    fb = QgsProcessingFeedback()
+    ctx = QgsProcessingContext()
+    ctx.setProject(proj)
+
+    # 1. 01C com 1 único polígono comercial e POLY_SUBDIVIDE=False -> NÃO subdivide, preserva atributo do usuário!
+    single_gpkg = tmp_path / "talhao_unico.gpkg"
+    _write_rich_gpkg(
+        single_gpkg,
+        [{"Proprietario": "Fazenda_Esperanca", "_rect": (780000.0, 7280000.0, 780100.0, 7280100.0)}],
+        epsg=32721,
+    )
+    vl_single = QgsVectorLayer(str(single_gpkg), "talhao_unico", "ogr")
+    out_01c = str(tmp_path / "out_01c_single.gpkg")
+    alg_01c = GemapFieldShapePolyAlgorithm()
+    alg_01c.initAlgorithm({})
+    alg_01c.processAlgorithm(
+        {
+            "INPUT_POLY": vl_single,
+            "POLY_SUBDIVIDE": False,
+            "AREA_MODE": 1,  # TALHAO
+            "N_ROWS": 4,
+            "N_COLS": 5,
+            "N_TREATS": 5,
+            "TREAT_MODE": 0,
+            "RANDOM_SEED": 0,
+            "BUFFER_X": 0.5,
+            "BUFFER_Y": 0.5,
+            "CLOCKWISE_ORDER": True,
+            "OUTPUT": out_01c,
+        },
+        ctx,
+        fb,
+    )
+    vl_out = QgsVectorLayer(out_01c, "out", "ogr")
+    assert vl_out.isValid() and vl_out.featureCount() == 1
+    fnames = set(vl_out.fields().names())
+    assert "Proprietario" in fnames and "Talhao" in fnames and "Area_ha" in fnames
+    assert "Tratamento" not in fnames and "Bloco" not in fnames
+    ft0 = next(vl_out.getFeatures())
+    assert ft0["Proprietario"] == "Fazenda_Esperanca"
+    assert 0.9 < float(ft0["Area_ha"]) < 1.1  # 100m x 100m = 1.0 ha
+
+    # 2. 01A com RANDOM_SEED=42 reproduzível e modo TALHAO
+    alg_01a = GemapFieldShape4PtsAlgorithm()
+    alg_01a.initAlgorithm({})
+    p_base = {
+        "PT_1": "780000,7280020", "PT_2": "780030,7280020", "PT_3": "780030,7280000", "PT_4": "780000,7280000",
+        "AREA_MODE": 0, "N_ROWS": 3, "N_COLS": 4, "N_TREATS": 4, "TREAT_MODE": 1, "RANDOM_SEED": 42,
+        "BUFFER_X": 0.5, "BUFFER_Y": 0.5, "CLOCKWISE_ORDER": False,
+    }
+    o1, o2 = str(tmp_path / "seed1.gpkg"), str(tmp_path / "seed2.gpkg")
+    alg_01a.processAlgorithm(dict(p_base, OUTPUT=o1), ctx, fb)
+    alg_01a.processAlgorithm(dict(p_base, OUTPUT=o2), ctx, fb)
+    t1 = [f["Tratamento"] for f in QgsVectorLayer(o1, "s1", "ogr").getFeatures()]
+    t2 = [f["Tratamento"] for f in QgsVectorLayer(o2, "s2", "ogr").getFeatures()]
+    assert t1 == t2 and len(t1) == 12
+
+
+def test_v030_1d_plot_layout_editor_experimento_and_talhao_qgis4(qgis_app, tmp_path):
+    from qgis.core import QgsVectorLayer
+    from gemap_sr1.core.vector_ops import infer_vector_area_mode
+    from gemap_sr1.gui.plot_layout_editor_dialog import PlotLayoutEditorDialog
+
+    # 1. Experimento com coluna espectral pré-existente OSAVI_Med -> 1D preserva OSAVI_Med, renomeia, cola TSV e grava Fator_A/B
+    exp_gpkg = tmp_path / "exp_1d.gpkg"
+    rows = [
+        {"Plot_ID": 1, "Linha": 1, "Coluna": 1, "Bloco": "B01", "Tratamento": "T01", "Codigo": "P001", "OSAVI_Med": 0.51},
+        {"Plot_ID": 2, "Linha": 1, "Coluna": 2, "Bloco": "B01", "Tratamento": "T02", "Codigo": "P002", "OSAVI_Med": 0.62},
+        {"Plot_ID": 3, "Linha": 2, "Coluna": 1, "Bloco": "B02", "Tratamento": "T02", "Codigo": "P003", "OSAVI_Med": 0.64},
+        {"Plot_ID": 4, "Linha": 2, "Coluna": 2, "Bloco": "B02", "Tratamento": "T01", "Codigo": "P004", "OSAVI_Med": 0.53},
+    ]
+    _write_rich_gpkg(exp_gpkg, rows, epsg=32721)
+    vl = QgsVectorLayer(str(exp_gpkg), "exp_1d", "ogr")
+    assert vl.isValid()
+
+    dlg = PlotLayoutEditorDialog(iface=None, initial_layer=vl)
+    dlg.chk_factors.setChecked(True)
+    # Cola matriz 2x2 do Excel (TSV)
+    pasted = dlg.apply_clipboard_text("Testemunha\tDose_100N\nDose_100N\tTestemunha")
+    assert pasted == 4
+    # Preenche Fator_A / Fator_B nos metadados
+    for m in dlg._features_meta:
+        m["Fator_A"] = "A1" if m["Linha"] == 1 else "A2"
+        m["Fator_B"] = "B1" if m["Coluna"] == 1 else "B2"
+    assert dlg.apply_changes_to_layer() is True
+
+    vl_reload = QgsVectorLayer(str(exp_gpkg), "exp_1d_r", "ogr")
+    fnames = set(vl_reload.fields().names())
+    assert {"Tratamento", "Fator_A", "Fator_B", "Area_ha", "OSAVI_Med"}.issubset(fnames)
+    by_pid = {int(f["Plot_ID"]): f for f in vl_reload.getFeatures()}
+    assert by_pid[1]["Tratamento"] == "Testemunha" and by_pid[2]["Tratamento"] == "Dose_100N"
+    assert math.isclose(float(by_pid[1]["OSAVI_Med"]), 0.51, abs_tol=1e-4)
+    assert float(by_pid[1]["Area_ha"]) > 0.0
+
+    # 2. Modo Talhões Comerciais no Editor 1D
+    tal_gpkg = tmp_path / "tal_1d.gpkg"
+    _write_rich_gpkg(
+        tal_gpkg,
+        [
+            {"Plot_ID": 1, "Talhao": "T1", "NDVI_Med": 0.72},
+            {"Plot_ID": 2, "Talhao": "T2", "NDVI_Med": 0.65},
+        ],
+        epsg=32721,
+    )
+    vl_t = QgsVectorLayer(str(tal_gpkg), "tal_1d", "ogr")
+    assert infer_vector_area_mode(vl_t) == "TALHAO"
+    dlg_t = PlotLayoutEditorDialog(iface=None, initial_layer=vl_t)
+    assert dlg_t.cmb_area_mode.currentIndex() == 1
+    dlg_t._features_meta[0]["Talhao"] = "Pivo_Norte"
+    dlg_t._features_meta[0]["Cultivar"] = "TMG_7063"
+    assert dlg_t.apply_changes_to_layer() is True
+    vl_t_r = QgsVectorLayer(str(tal_gpkg), "tal_1d_r", "ogr")
+    f0 = next(vl_t_r.getFeatures())
+    assert f0["Talhao"] == "Pivo_Norte" and f0["Cultivar"] == "TMG_7063"
+    assert "Tratamento" not in set(vl_t_r.fields().names())
+
+
+def test_v030_defaults_json_only_no_xlsx_or_r_across_02a_03b_03c_03d_qgis4(qgis_app, tmp_path):
+    import json
+    from qgis.core import QgsProcessingContext, QgsProcessingFeedback, QgsProject, QgsRasterLayer, QgsVectorLayer
+    from gemap_sr1.processing.algorithms import (
+        GemapFieldPlotAnalysisAlgorithm,
+        GemapStatisticalAnalysisAlgorithm,
+        GemapTimeSeriesAnalysisAlgorithm,
+        GemapUnifiedPipelineAlgorithm,
+    )
+
+    fb = QgsProcessingFeedback()
+    ctx = QgsProcessingContext()
+    ctx.setProject(QgsProject.instance())
+
+    # 1. 02A padrão -> gera JSON, ZERO .xlsx
+    gt = (780000.0, 0.05, 0.0, 7280000.0, 0.0, -0.05)
+    rgb_tif = tmp_path / "def_rgb.tif"
+    _write_test_tif(
+        rgb_tif,
+        [np.full((30, 30), 70, dtype=np.uint8), np.full((30, 30), 175, dtype=np.uint8), np.full((30, 30), 55, dtype=np.uint8)],
+        gt=gt, epsg=32721, dtype=gdal.GDT_Byte,
+    )
+    plots_gpkg = tmp_path / "def_plots.gpkg"
+    _write_test_polygon_gpkg(plots_gpkg, [(780000.1, 7279998.6, 780001.4, 7279999.9)], epsg=32721)
+    out_02a = tmp_path / "out_02a_def"
+    alg_02a = GemapUnifiedPipelineAlgorithm()
+    alg_02a.initAlgorithm({})
+    res_02a = alg_02a.processAlgorithm(
+        {
+            "IMG_DATE": "081226", "INPUT_RASTER": QgsRasterLayer(str(rgb_tif), "rgb"),
+            "INPUT_SHAPE": QgsVectorLayer(str(plots_gpkg), "p", "ogr"),
+            "SENSOR_PRESET": 0, "CALC_EXGR": True, "REMOVE_SOIL": False, "FILTER_MODE": 3,
+            "GROUP_OUTPUTS": False, "OUTPUT_FOLDER": str(out_02a),
+        },
+        ctx, fb,
+    )
+    assert os.path.isfile(res_02a["OUTPUT_JSON"])
+    assert not glob.glob(str(out_02a / "**" / "*.xlsx"), recursive=True)
+
+    # 2. 03B padrão (DBC) -> gera JSON, ZERO .xlsx, ZERO .R
+    exp_gpkg = tmp_path / "OSAVI_081226.gpkg"
+    exp_rows = []
+    pid = 1
+    for bl, bsh in [("B01", -0.02), ("B02", 0.0), ("B03", 0.02)]:
+        for trt, base in [("T01", 0.42), ("T02", 0.58), ("T03", 0.74)]:
+            exp_rows.append({"Plot_ID": pid, "Bloco": bl, "Tratamento": trt, "OSAVI_Med": base + bsh + 0.005 * (pid % 2)})
+            pid += 1
+    _write_rich_gpkg(exp_gpkg, exp_rows, epsg=32721, layer_name="OSAVI_081226")
+    vl_exp = QgsVectorLayer(str(exp_gpkg), "OSAVI_081226", "ogr")
+
+    out_03b = tmp_path / "out_03b_def"
+    alg_03b = GemapStatisticalAnalysisAlgorithm()
+    alg_03b.initAlgorithm({})
+    res_03b = alg_03b.processAlgorithm(
+        {
+            "INPUT_LAYER": vl_exp, "IMG_DATE": "081226", "DESIGN_TYPE": 1,
+            "SHOW_INTERACTIVE_REPORT": False, "GENERATE_CHARTS": True, "OUTPUT_FOLDER": str(out_03b),
+        },
+        ctx, fb,
+    )
+    assert os.path.isfile(res_03b["OUTPUT_JSON"])
+    b3b = json.load(open(res_03b["OUTPUT_JSON"], encoding="utf-8"))
+    assert b3b["schema_version"] == "1.0" and len(b3b["provenance"]["sha256"]) == 64
+    assert not glob.glob(str(out_03b / "**" / "*.xlsx"), recursive=True)
+    assert not glob.glob(str(out_03b / "**" / "*.R"), recursive=True)
+
+    # 3. 03C padrão (Talhões) -> prioriza coluna Talhao, gera JSON, ZERO .xlsx, ZERO .R
+    tal_gpkg = tmp_path / "NDVI_081226.gpkg"
+    tal_rows = [
+        {"Plot_ID": 1, "Talhao": "Norte", "NDVI_Med": 0.74},
+        {"Plot_ID": 2, "Talhao": "Norte", "NDVI_Med": 0.76},
+        {"Plot_ID": 3, "Talhao": "Norte", "NDVI_Med": 0.75},
+        {"Plot_ID": 4, "Talhao": "Sul", "NDVI_Med": 0.42},
+        {"Plot_ID": 5, "Talhao": "Sul", "NDVI_Med": 0.44},
+        {"Plot_ID": 6, "Talhao": "Sul", "NDVI_Med": 0.41},
+    ]
+    _write_rich_gpkg(tal_gpkg, tal_rows, epsg=32721, layer_name="NDVI_081226")
+    vl_tal = QgsVectorLayer(str(tal_gpkg), "NDVI_081226", "ogr")
+
+    out_03c = tmp_path / "out_03c_def"
+    alg_03c = GemapFieldPlotAnalysisAlgorithm()
+    alg_03c.initAlgorithm({})
+    res_03c = alg_03c.processAlgorithm(
+        {
+            "INPUT_LAYER": vl_tal, "IMG_DATE": "081226", "ANALYSIS_MODE": 0,
+            "SHOW_INTERACTIVE_REPORT": False, "GENERATE_CHARTS": True, "OUTPUT_FOLDER": str(out_03c),
+        },
+        ctx, fb,
+    )
+    assert os.path.isfile(res_03c["OUTPUT_JSON"])
+    b3c = json.load(open(res_03c["OUTPUT_JSON"], encoding="utf-8"))
+    assert b3c["provenance"]["processing_params"]["field_id_col"] == "Talhao"
+    assert {r["field_label"] for r in b3c["results"]} == {"Norte", "Sul"}
+    assert all(isinstance(ci, dict) and ci.get("field_label") in ("Norte", "Sul") for ci in b3c["chart_items"])
+    assert not glob.glob(str(out_03c / "**" / "*.xlsx"), recursive=True)
+    assert not glob.glob(str(out_03c / "**" / "*.R"), recursive=True)
+
+    # 4. 03D padrão (Série Temporal DBC + Talhão sem Tratamento) -> gera JSON, ZERO .xlsx, ZERO .R
+    ts_dir = tmp_path / "ts_exp_dir"
+    ts_dir.mkdir()
+    _write_rich_gpkg(ts_dir / "OSAVI_011026.gpkg", exp_rows, epsg=32721, layer_name="OSAVI_011026")
+    exp_rows_d2 = [dict(r, OSAVI_Med=r["OSAVI_Med"] + 0.15) for r in exp_rows]
+    _write_rich_gpkg(ts_dir / "OSAVI_151026.gpkg", exp_rows_d2, epsg=32721, layer_name="OSAVI_151026")
+
+    out_03d = tmp_path / "out_03d_def"
+    alg_03d = GemapTimeSeriesAnalysisAlgorithm()
+    alg_03d.initAlgorithm({})
+    res_03d = alg_03d.processAlgorithm(
+        {
+            "LAYERS_OR_DIR": str(ts_dir), "ID_COL": "Plot_ID", "TREAT_COL": "Tratamento", "BLOCK_COL": "Bloco",
+            "SHOW_INTERACTIVE_REPORT": False, "GENERATE_CHARTS": True, "OUTPUT_FOLDER": str(out_03d),
+        },
+        ctx, fb,
+    )
+    assert os.path.isfile(res_03d["OUTPUT_JSON"])
+    b3d = json.load(open(res_03d["OUTPUT_JSON"], encoding="utf-8"))
+    assert b3d["results"][0]["aacvv_anova"]["design"] == "DBC"  # Correção design_mode propagado!
+    assert not glob.glob(str(out_03d / "**" / "*.xlsx"), recursive=True)
+    assert not glob.glob(str(out_03d / "**" / "*.R"), recursive=True)
+
+    # Série temporal em modo TALHAO (sem coluna Tratamento) -> aacvv_anova deve ser None
+    ts_tal = tmp_path / "ts_tal_dir"
+    ts_tal.mkdir()
+    _write_rich_gpkg(ts_tal / "NDVI_011026.gpkg", tal_rows, epsg=32721, layer_name="NDVI_011026")
+    _write_rich_gpkg(ts_tal / "NDVI_151026.gpkg", [dict(r, NDVI_Med=r["NDVI_Med"] + 0.1) for r in tal_rows], epsg=32721, layer_name="NDVI_151026")
+    res_03d_tal = alg_03d.processAlgorithm(
+        {
+            "LAYERS_OR_DIR": str(ts_tal), "ID_COL": "Plot_ID", "TREAT_COL": "Tratamento", "BLOCK_COL": "Bloco",
+            "SHOW_INTERACTIVE_REPORT": False, "GENERATE_CHARTS": False, "OUTPUT_FOLDER": str(tmp_path / "out_03d_tal"),
+        },
+        ctx, fb,
+    )
+    b3d_t = json.load(open(res_03d_tal["OUTPUT_JSON"], encoding="utf-8"))
+    assert b3d_t["results"][0]["aacvv_anova"] is None
+
+
+def test_v030_optional_xlsx_styled_and_r_scripts_when_enabled_qgis4(qgis_app, tmp_path):
+    from qgis.core import QgsProcessingContext, QgsProcessingFeedback, QgsProject, QgsVectorLayer
+    from gemap_sr1.processing.algorithms import GemapStatisticalAnalysisAlgorithm
+
+    # Dados Split-Plot DBC 2x2 com 3 blocos
+    rows = []
+    pid = 1
+    for bl, bsh in [("B1", -0.5), ("B2", 0.0), ("B3", 0.5)]:
+        for fa, av in [("A1", 10.0), ("A2", 18.0)]:
+            for fb_lv, bv in [("S1", 0.0), ("S2", 6.0)]:
+                inter = 4.0 if (fa == "A2" and fb_lv == "S2") else 0.0
+                rows.append({"Plot_ID": pid, "Bloco": bl, "Fator_A": fa, "Fator_B": fb_lv, "Prod_Med": av + bv + inter + bsh + 0.1 * (pid % 3)})
+                pid += 1
+    sp_gpkg = tmp_path / "Split_081226.gpkg"
+    _write_rich_gpkg(sp_gpkg, rows, epsg=32721, layer_name="Split_081226")
+    vl = QgsVectorLayer(str(sp_gpkg), "Split_081226", "ogr")
+
+    fb = QgsProcessingFeedback()
+    ctx = QgsProcessingContext()
+    ctx.setProject(QgsProject.instance())
+    out_dir = tmp_path / "out_opt_on"
+    alg = GemapStatisticalAnalysisAlgorithm()
+    alg.initAlgorithm({})
+    res = alg.processAlgorithm(
+        {
+            "INPUT_LAYER": vl, "IMG_DATE": "081226", "DESIGN_TYPE": 6,
+            "FACTOR_A_FIELD": "Fator_A", "FACTOR_B_FIELD": "Fator_B", "BLOCK_FIELD": "Bloco",
+            "SHOW_INTERACTIVE_REPORT": False, "GENERATE_CHARTS": True,
+            "EXPORT_XLSX": True, "EXPORT_R_SCRIPT": True, "OUTPUT_FOLDER": str(out_dir),
+        },
+        ctx, fb,
+    )
+    assert os.path.isfile(res["OUTPUT_JSON"])
+    assert os.path.isfile(res["OUTPUT_XLSX"])
+    r_files = glob.glob(str(out_dir / "**" / "*.R"), recursive=True)
+    assert len(r_files) == 1
+    r_txt = open(r_files[0], encoding="utf-8").read()
+    assert "psub2.dbc(" in r_txt and "v0.30.0" in r_txt
+
+    # Valida OpenXML nativo estilizado (xl/styles.xml + autoFilter)
+    with zipfile.ZipFile(res["OUTPUT_XLSX"], "r") as zf:
+        names = set(zf.namelist())
+        assert "xl/styles.xml" in names
+        ET.fromstring(zf.read("xl/styles.xml"))
+        sheet1 = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        assert "<autoFilter" in sheet1 and "<cols>" in sheet1
+
+
+def test_v030_xlsx_formula_injection_guard(tmp_path):
+    xlsx_p = str(tmp_path / "guard.xlsx")
+    write_multi_sheet_xlsx(
+        xlsx_p,
+        [("Dados", ["Nome", "Valor", "Negativo"], [["=SUM(A1:A2)", "+10+2", -0.45], ["@CMD", "-formula", 1.25]])],
+    )
+    with zipfile.ZipFile(xlsx_p, "r") as zf:
+        s1 = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        assert "'=SUM(A1:A2)" in s1
+        assert "'+10+2" in s1
+        assert "'@CMD" in s1
+        assert "'-formula" in s1
+        assert "<v>-0.45</v>" in s1
+
+
+def test_v030_cartographic_pdf_300dpi_experimental_talhoes_and_timeseries_qgis4(qgis_app, tmp_path):
+    from qgis.core import QgsRasterLayer, QgsVectorLayer
+    from gemap_sr1.core.cartographic_layout import export_bundle_to_cartographic_pdf
+    from gemap_sr1.core.chart_engine import (
+        render_factorial_or_splitplot_chart,
+        render_time_series_chart,
+        render_within_field_chart,
+    )
+    from gemap_sr1.core.report_bundle import create_report_bundle
+    from gemap_sr1.core.stats_ops import run_factorial2_anova
+
+    # Cria raster + vetor reais para a Prancha Cartográfica (Página 1 A4 Paisagem)
+    gt = (780000.0, 0.25, 0.0, 7280020.0, 0.0, -0.25)
+    r_tif = tmp_path / "OSAVI_081226.tif"
+    _write_test_tif(r_tif, np.linspace(0.2, 0.85, 6400, dtype=np.float32).reshape(80, 80), gt=gt, epsg=32721)
+    rl = QgsRasterLayer(str(r_tif), "OSAVI_081226")
+
+    rows = []
+    for i, (bl, a, b, y) in enumerate([
+        ("B1", "A1", "B1", 0.30), ("B1", "A1", "B2", 0.72), ("B1", "A2", "B1", 0.75), ("B1", "A2", "B2", 0.35),
+        ("B2", "A1", "B1", 0.32), ("B2", "A1", "B2", 0.74), ("B2", "A2", "B1", 0.77), ("B2", "A2", "B2", 0.37),
+        ("B3", "A1", "B1", 0.31), ("B3", "A1", "B2", 0.73), ("B3", "A2", "B1", 0.76), ("B3", "A2", "B2", 0.36),
+    ], 1):
+        rows.append({"Plot_ID": i, "Bloco": bl, "Fator_A": a, "Fator_B": b, "Tratamento": f"{a}_{b}", "OSAVI_Med": y})
+    v_gpkg = tmp_path / "exp_map.gpkg"
+    _write_rich_gpkg(v_gpkg, rows, epsg=32721)
+    vl = QgsVectorLayer(str(v_gpkg), "exp_map", "ogr")
+
+    # 1. PDF Cartográfico Experimental (Fatorial DBC com interação)
+    res_f = run_factorial2_anova(rows, "OSAVI_Med", "Fator_A", "Fator_B", block_col="Bloco", design_mode=1)
+    chart_f = str(tmp_path / "chart_fat.png")
+    render_factorial_or_splitplot_chart(res_f, chart_f)
+    assert os.path.isfile(chart_f)
+
+    bundle_exp = create_report_bundle(
+        scope="EXPERIMENTAL",
+        index_name="OSAVI",
+        date_tag="081226",
+        results=[res_f],
+        study_metadata={"projeto": "Ensaio Soja GEMAP", "local": "Marechal Cândido Rondon - PR", "cultivo": "Soja"},
+        chart_items=[{"path": chart_f, "variable": "OSAVI_Med", "field_label": ""}],
+    )
+    pdf_exp = str(tmp_path / "Relatorio_Cartografico_Exp.pdf")
+    layout_exp, out_p = export_bundle_to_cartographic_pdf(
+        bundle_exp, pdf_exp, vector_layer=vl, raster_layer=rl, plugin_dir=PLUGIN_DIR, dpi=300
+    )
+    assert os.path.isfile(out_p) and os.path.getsize(out_p) > 15000
+    assert open(out_p, "rb").read(5) == b"%PDF-"
+    assert layout_exp.pageCollection().pageCount() >= 2
+    p0_sz = layout_exp.pageCollection().page(0).pageSize()
+    p1_sz = layout_exp.pageCollection().page(1).pageSize()
+    assert p0_sz.width() > p0_sz.height()  # Pág 1 = A4 Paisagem
+    assert p1_sz.height() > p1_sz.width()  # Pág 2 = A4 Retrato
+
+    # 2. PDF Cartográfico Talhões + Série Temporal
+    w_res = run_within_field_analysis(rows[:6], "OSAVI_Med", [1, 2, 3, 4, 5, 6], [1, 1, 2, 2, 3, 3], field_label="Pivo_01")
+    chart_w = render_within_field_chart(w_res, str(tmp_path / "chart_w.png"))
+    bundle_tal = create_report_bundle(scope="TALHOES", index_name="OSAVI", date_tag="081226", results=[w_res], chart_items=[chart_w])
+    pdf_tal = str(tmp_path / "Relatorio_Cartografico_Talhoes.pdf")
+    layout_tal, _ = export_bundle_to_cartographic_pdf(bundle_tal, pdf_tal, vector_layer=vl, plugin_dir=PLUGIN_DIR, dpi=300)
+    assert open(pdf_tal, "rb").read(5) == b"%PDF-" and layout_tal.pageCollection().pageCount() >= 2
+
+    ts_res = run_time_series_analysis(
+        [
+            {"date": "011026", "date_label": "01/10/26", "records": rows[:4]},
+            {"date": "151026", "date_label": "15/10/26", "records": [dict(r, OSAVI_Med=r["OSAVI_Med"] + 0.12) for r in rows[:4]]},
+        ],
+        "OSAVI_Med", id_col="Plot_ID", treat_col="Tratamento", block_col="Bloco", design_mode=0,
+    )
+    chart_ts = render_time_series_chart(ts_res, str(tmp_path / "chart_ts.png"))
+    bundle_ts = create_report_bundle(scope="SERIE_TEMPORAL", index_name="OSAVI", date_tag="011026_a_151026", results=[ts_res], chart_items=[chart_ts])
+    pdf_ts = str(tmp_path / "Relatorio_Cartografico_TS.pdf")
+    layout_ts, _ = export_bundle_to_cartographic_pdf(bundle_ts, pdf_ts, vector_layer=vl, plugin_dir=PLUGIN_DIR, dpi=300)
+    assert open(pdf_ts, "rb").read(5) == b"%PDF-" and layout_ts.pageCollection().pageCount() >= 2
+
+
+def test_v030_03b_auto_export_pdf_e2e_qgis4(qgis_app, tmp_path):
+    from qgis.core import QgsProcessingContext, QgsProcessingFeedback, QgsProject, QgsVectorLayer
+    from gemap_sr1.processing.algorithms import GemapStatisticalAnalysisAlgorithm
+
+    rows = []
+    pid = 1
+    for bl, bsh in [("B1", -0.2), ("B2", 0.0), ("B3", 0.2)]:
+        for trt, mu in [("Testemunha", 0.40), ("Manejo_A", 0.62), ("Manejo_B", 0.78)]:
+            rows.append({"Plot_ID": pid, "Bloco": bl, "Tratamento": trt, "OSAVI_Med": mu + bsh * 0.1 + 0.01 * (pid % 2)})
+            pid += 1
+    gpkg = tmp_path / "OSAVI_081226.gpkg"
+    _write_rich_gpkg(gpkg, rows, epsg=32721)
+    vl = QgsVectorLayer(str(gpkg), "OSAVI_081226", "ogr")
+
+    fb = QgsProcessingFeedback()
+    ctx = QgsProcessingContext()
+    ctx.setProject(QgsProject.instance())
+    out_dir = tmp_path / "out_autopdf"
+    alg = GemapStatisticalAnalysisAlgorithm()
+    alg.initAlgorithm({})
+    params = {
+        "INPUT_LAYER": vl, "IMG_DATE": "081226", "DESIGN_TYPE": 1,
+        "SHOW_INTERACTIVE_REPORT": False, "GENERATE_CHARTS": True, "AUTO_EXPORT_PDF": True,
+        "OUTPUT_FOLDER": str(out_dir),
+    }
+    alg.prepareAlgorithm(params, ctx, fb)
+    res_p = alg.processAlgorithm(params, ctx, fb)
+    res_post = alg.postProcessAlgorithm(ctx, fb)
+    assert os.path.isfile(res_p["OUTPUT_JSON"])
+    assert os.path.isfile(res_post["OUTPUT_PDF"])
+    assert open(res_post["OUTPUT_PDF"], "rb").read(5) == b"%PDF-"
+    assert not glob.glob(str(out_dir / "**" / "*.xlsx"), recursive=True)
+    assert not glob.glob(str(out_dir / "**" / "*.R"), recursive=True)
+
+
+def test_v030_stats_and_execution_dialogs_optional_defaults_qgis4(qgis_app, tmp_path):
+    from qgis.core import QgsRasterLayer, QgsVectorLayer
+    from gemap_sr1.gui.execution_dialog import GemapContextualExecutionDialog
+    from gemap_sr1.gui.stats_execution_dialog import GemapStatsExecutionDialog
+
+    # 1. Execution dialog: chk_export_xlsx inicia DESMARCADO (False)
+    rgb_tif = tmp_path / "ed_rgb.tif"
+    _write_test_tif(
+        rgb_tif,
+        [np.full((20, 20), 80, dtype=np.uint8), np.full((20, 20), 170, dtype=np.uint8), np.full((20, 20), 60, dtype=np.uint8)],
+        gt=(780000.0, 0.05, 0.0, 7280000.0, 0.0, -0.05), epsg=32721, dtype=gdal.GDT_Byte,
+    )
+    gpkg = tmp_path / "ed_plots.gpkg"
+    _write_rich_gpkg(
+        gpkg,
+        [{"Plot_ID": 1, "Linha": 1, "Coluna": 1, "Bloco": "B1", "Tratamento": "T1", "Fator_A": "A1", "Fator_B": "B1", "Area_ha": 0.01, "OSAVI_Med": 0.65}],
+        epsg=32721,
+    )
+    rl = QgsRasterLayer(str(rgb_tif), "ed_rgb")
+    vl = QgsVectorLayer(str(gpkg), "ed_plots", "ogr")
+    rep = inspect_inputs(rl, input_mode="multiband", vector_source=vl, sensor_preset=0, profile_code=1)
+    dlg_exec = GemapContextualExecutionDialog(
+        iface=None, input_mode="multiband", raster_source=rl, shape_layer=vl,
+        img_date_ddmmaa="081226", sensor_preset=0, profile_code=1, inspection_report=rep,
+    )
+    assert dlg_exec.chk_export_xlsx is not None and dlg_exec.chk_export_xlsx.isChecked() is False
+    _, p_exec = dlg_exec.build_parameters(out_dir=str(tmp_path))
+    assert p_exec["EXPORT_XLSX"] is False
+    dlg_exec.chk_export_xlsx.setChecked(True)
+    _, p_exec2 = dlg_exec.build_parameters(out_dir=str(tmp_path))
+    assert p_exec2["EXPORT_XLSX"] is True
+
+    # 2. Stats Execution Dialog (3A / 3B / 3C): .xlsx e .R desmarcados por padrão + visibilidade contextual
+    dlg_exp = GemapStatsExecutionDialog(mode_key="experimental", initial_layer=vl, img_date_ddmmaa="081226")
+    assert dlg_exp.chk_export_xlsx.isChecked() is False
+    assert dlg_exp.chk_export_r.isChecked() is False
+    assert "Area_ha" not in dlg_exp.var_checks and "Plot_ID" not in dlg_exp.var_checks
+    assert "OSAVI_Med" in dlg_exp.var_checks
+
+    # DQL (index 2) -> Linha/Coluna visíveis, Fator A/B ocultos
+    dlg_exp.cmb_design.setCurrentIndex(2)
+    assert dlg_exp.row_row.isHidden() is False and dlg_exp.row_col.isHidden() is False
+    assert dlg_exp.row_fa.isHidden() is True and dlg_exp.row_fb.isHidden() is True
+
+    # Split-Plot DBC (index 6) -> Fator A/B e Bloco visíveis, Tratamento oculto
+    dlg_exp.cmb_design.setCurrentIndex(6)
+    assert dlg_exp.row_fa.isHidden() is False and dlg_exp.row_fb.isHidden() is False
+    assert dlg_exp.row_block.isHidden() is False and dlg_exp.row_treat.isHidden() is True
+    assert "Parcela Principal" in dlg_exp.lbl_fa.text()
+
+    alg_id, p_st = dlg_exp.build_parameters(out_dir=str(tmp_path))
+    assert alg_id == "gemap_sr1:stats_graphics_pipeline"
+    assert p_st["EXPORT_XLSX"] is False and p_st["EXPORT_R_SCRIPT"] is False
+
+    dlg_tal = GemapStatsExecutionDialog(mode_key="talhoes", initial_layer=vl, img_date_ddmmaa="081226")
+    assert dlg_tal.chk_export_xlsx.isChecked() is False and dlg_tal.chk_export_r.isChecked() is False
+
+    dlg_ser = GemapStatsExecutionDialog(mode_key="series", img_date_ddmmaa="081226")
+    assert dlg_ser.chk_export_xlsx.isChecked() is False and dlg_ser.chk_export_r.isChecked() is False
+
+
+def test_v030_qt_compat_custom_wkt_crs_and_project_settings(qgis_app):
+    from qgis.core import QgsCoordinateReferenceSystem
+    from gemap_sr1.core.qt_compat import (
+        create_memory_layer_preserve_crs,
+        load_project_setting,
+        save_project_setting,
+    )
+
+    custom_wkt = (
+        'PROJCS["Local_Agronomy_TM",GEOGCS["WGS 84",DATUM["WGS_1984",'
+        'SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],'
+        'UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],'
+        'PARAMETER["latitude_of_origin",-24.5],PARAMETER["central_meridian",-54.0],'
+        'PARAMETER["scale_factor",1.0],PARAMETER["false_easting",500000],'
+        'PARAMETER["false_northing",10000000],UNIT["metre",1]]'
+    )
+    crs = QgsCoordinateReferenceSystem()
+    crs.createFromWkt(custom_wkt)
+    assert crs.isValid()
+    vl = create_memory_layer_preserve_crs("custom_crs_test", crs)
+    assert vl.isValid() and vl.crs().isValid() and not vl.crs().isGeographic()
+
+    save_project_setting("test_roundtrip_str", "Unioeste_GEMAP", scope="gemap_sr1_test")
+    save_project_setting("test_roundtrip_dict", {"a": 1, "ok": True}, scope="gemap_sr1_test")
+    assert load_project_setting("test_roundtrip_str", default="", scope="gemap_sr1_test") == "Unioeste_GEMAP"
+    assert load_project_setting("test_roundtrip_dict", default={}, scope="gemap_sr1_test") == {"a": 1, "ok": True}
+
+
+def test_v030_report_bundle_nan_inf_sanitization_and_sha256(tmp_path):
+    import json
+    from gemap_sr1.core.report_bundle import (
+        compute_provenance_sha256,
+        create_report_bundle,
+        load_report_bundle_json,
+        save_report_bundle_json,
+    )
+
+    src_f = tmp_path / "dummy.gpkg"
+    src_f.write_bytes(b"gemap-audit-payload")
+    h1 = compute_provenance_sha256([str(src_f)], {"alpha": 0.05})
+    h2 = compute_provenance_sha256([str(src_f)], {"alpha": 0.05})
+    assert len(h1) == 64 and h1 == h2
+
+    bundle = create_report_bundle(
+        scope="EXPERIMENTAL",
+        index_name="OSAVI",
+        date_tag="081226",
+        results=[{"val_nan": float("nan"), "val_inf": float("inf"), "arr": np.array([1.0, np.nan, 3.0])}],
+        source_paths=[str(src_f)],
+    )
+    jpath = str(tmp_path / "strict_bundle.json")
+    save_report_bundle_json(bundle, jpath)
+    loaded = load_report_bundle_json(jpath)
+    assert loaded["results"][0]["val_nan"] is None
+    assert loaded["results"][0]["val_inf"] is None
+    assert loaded["results"][0]["arr"] == [1.0, None, 3.0]
+    raw_txt = open(jpath, "r", encoding="utf-8").read()
+    assert "NaN" not in raw_txt and "Infinity" not in raw_txt
+    assert json.loads(raw_txt)["schema_version"] == "1.0"
+
+
+def test_v030_02d_multi_raster_batch_respects_export_xlsx_flag_qgis4(qgis_app, tmp_path):
+    from qgis.core import QgsProcessingContext, QgsProcessingFeedback, QgsProject, QgsRasterLayer, QgsVectorLayer
+    from gemap_sr1.processing.algorithms import GemapPrecomputedIndexAlgorithm
+
+    gt = (780000.0, 0.05, 0.0, 7280000.0, 0.0, -0.05)
+    t1 = tmp_path / "Mapa_NDVI_081226.tif"
+    t2 = tmp_path / "Mapa_NDRE_081226.tif"
+    _write_test_tif(t1, np.linspace(0.3, 0.8, 900, dtype=np.float32).reshape(30, 30), gt=gt, epsg=32721)
+    _write_test_tif(t2, np.linspace(0.1, 0.5, 900, dtype=np.float32).reshape(30, 30), gt=gt, epsg=32721)
+    plots_gpkg = tmp_path / "p_02d.gpkg"
+    _write_test_polygon_gpkg(plots_gpkg, [(780000.1, 7279998.6, 780001.4, 7279999.9)], epsg=32721)
+
+    rl1 = QgsRasterLayer(str(t1), "Mapa_NDVI_081226")
+    rl2 = QgsRasterLayer(str(t2), "Mapa_NDRE_081226")
+    vl = QgsVectorLayer(str(plots_gpkg), "p_02d", "ogr")
+    fb = QgsProcessingFeedback()
+    ctx = QgsProcessingContext()
+    ctx.setProject(QgsProject.instance())
+
+    alg = GemapPrecomputedIndexAlgorithm()
+    alg.initAlgorithm({})
+
+    # 1. Padrão (EXPORT_XLSX=False) -> 0 arquivos .xlsx, 1 .json e 2 subcamadas no GPKG
+    out_no = tmp_path / "out_02d_no_xlsx"
+    res_no = alg.processAlgorithm(
+        {
+            "INPUT_RASTERS_MULTI": [rl1, rl2], "IMG_DATE": "081226", "INPUT_SHAPE": vl,
+            "FILTER_MODE": 3, "GROUP_OUTPUTS": False, "OUTPUT_FOLDER": str(out_no),
+        },
+        ctx, fb,
+    )
+    assert os.path.isfile(res_no["OUTPUT_JSON"])
+    assert not glob.glob(str(out_no / "**" / "*.xlsx"), recursive=True)
+    subs = {nm for _u, nm in iter_vector_sublayers_from_path(str(out_no / "Vetores" / "GEMAP_081226.gpkg"))}
+    assert subs == {"NDVI_081226", "NDRE_081226"}
+
+    # 2. Com EXPORT_XLSX=True -> gera 2 planilhas .xlsx (uma por índice no lote)
+    out_yes = tmp_path / "out_02d_with_xlsx"
+    alg.processAlgorithm(
+        {
+            "INPUT_RASTERS_MULTI": [rl1, rl2], "IMG_DATE": "081226", "INPUT_SHAPE": vl,
+            "FILTER_MODE": 3, "GROUP_OUTPUTS": False, "EXPORT_XLSX": True, "OUTPUT_FOLDER": str(out_yes),
+        },
+        ctx, fb,
+    )
+    xlsx_files = sorted(glob.glob(str(out_yes / "**" / "*.xlsx"), recursive=True))
+    assert len(xlsx_files) == 2
+
+
+def test_v030_report_dialogs_on_demand_callbacks_and_composer_qgis4(qgis_app, tmp_path):
+    from qgis.core import QgsProject
+    from gemap_sr1.core.cartographic_layout import open_bundle_in_qgis_composer
+    from gemap_sr1.core.report_bundle import create_report_bundle
+    from gemap_sr1.gui.field_report_dialog import RelatorioTalhoesDialog
+    from gemap_sr1.gui.report_dialog import RelatorioEstatisticoDialog
+
+    res_exp = run_anova_and_tukey(
+        [
+            {"Tratamento": "T1", "Bloco": "B1", "Y": 10.0}, {"Tratamento": "T1", "Bloco": "B2", "Y": 11.0},
+            {"Tratamento": "T2", "Bloco": "B1", "Y": 20.0}, {"Tratamento": "T2", "Bloco": "B2", "Y": 21.0},
+        ],
+        "Y", "Tratamento", "Bloco", design_mode=1,
+    )
+    bundle = create_report_bundle(scope="EXPERIMENTAL", index_name="Y", date_tag="081226", results=[res_exp])
+
+    called = {"xlsx": 0, "r": 0}
+    dlg_e = RelatorioEstatisticoDialog(
+        [res_exp], [], str(tmp_path), "", PLUGIN_DIR,
+        report_bundle=bundle,
+        on_export_xlsx=lambda: (called.__setitem__("xlsx", called["xlsx"] + 1) or str(tmp_path / "x.xlsx")),
+        on_export_r=lambda: (called.__setitem__("r", called["r"] + 1) or str(tmp_path / "a.R")),
+    )
+    assert "v0.30.0" in dlg_e.windowTitle()
+
+    w_res = run_within_field_analysis([{"Y": 0.4}, {"Y": 0.6}, {"Y": 0.8}], "Y", [1, 2, 3], [1, 2, 3], field_label="T01")
+    dlg_f = RelatorioTalhoesDialog(0, [w_res], [], str(tmp_path), "", PLUGIN_DIR)
+    assert "v0.30.0" in dlg_f.windowTitle()
+
+    proj = QgsProject.instance()
+    layout = open_bundle_in_qgis_composer(bundle, iface=None, project=proj, plugin_dir=PLUGIN_DIR)
+    assert proj.layoutManager().layoutByName(layout.name()) is not None
+    proj.layoutManager().removeLayout(layout)
+
+
+def test_v030_build_zip_cross_version_validator():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "gemap_build_zip",
+        os.path.join(WORKSPACE, "scripts", "build_zip.py"),
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    meta, n_py = mod.validate_plugin()
+    assert meta["version"].strip() == "0.30.0"
+    assert n_py >= 30

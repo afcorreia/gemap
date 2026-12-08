@@ -1,6 +1,6 @@
 # Fundamentação Metodológica e Equações — GEMAP SR1
 
-Este documento consolida as formulações matemáticas, procedimentos radiométricos e métodos estatísticos implementados no **GEMAP SR1 (v0.24.0)**, servindo de referência técnica para artigos científicos, dissertações, teses e relatórios agronômicos.
+Este documento consolida as formulações matemáticas, procedimentos radiométricos e métodos estatísticos implementados no **GEMAP SR1 (v0.30.0)**, servindo de referência técnica para artigos científicos, dissertações, teses e relatórios agronômicos.
 
 ---
 
@@ -94,18 +94,22 @@ No modo automático, $T_{\text{wet}} = P_5(T_c)$ e $T_{\text{dry}} = P_{95}(T_c)
 
 ## 5. Métodos Estatísticos Implementados (`core/stats_ops.py`)
 
-### 5.1 Experimentos em Parcelas (`3A` — ANOVA DIC / DBC e Tukey)
+### 5.1 Experimentos em Parcelas (`3A` — DIC, DBC, DQL, Fatorial Duplo e Parcelas Subdivididas)
 - **DIC (Delineamento Inteiramente Casualizado):** ANOVA de um fator clássico.
-- **DBC (Delineamento em Blocos Casualizados — Balanceado ou Desbalanceado):** utiliza ajuste por Mínimos Quadrados Ordinários (**Soma de Quadrados Parcial Tipo II** via decomposição matricial `np.linalg.lstsq`), garantindo decomposição ortogonal exata no caso balanceado e somas de quadrados sempre não-negativas e válidas quando há perda de parcelas (dados desbalanceados).
-- **Normalidade dos Resíduos:** teste de **Shapiro-Wilk** aplicado sobre os resíduos do modelo ajustado.
-- **Comparação Múltipla — Teste de Tukey ($\alpha = 0{,}05$):** amplitude estudentizada $q_{0{,}05;\,k,\,\nu}$ via `scipy.stats.studentized_range.ppf`, com número harmônico de repetições para casos desbalanceados:
-  $$\text{DMS} = q_{0{,}05;\,k,\,\nu}\sqrt{\frac{\text{QM}_{\text{Res}}}{r_h}}$$
+- **DBC (Delineamento em Blocos Casualizados — Balanceado ou Desbalanceado):** utiliza ajuste por Mínimos Quadrados Ordinários (**Soma de Quadrados Parcial Tipo II** via decomposição matricial `np.linalg.lstsq`), garantindo decomposição ortogonal exata no caso balanceado e somas de quadrados sempre não-negativas e válidas quando há perda de parcelas.
+- **DQL (Delineamento em Quadrado Latino — Balanceado ou Desbalanceado):** decompõe a variação total em *Tratamentos*, *Linhas*, *Colunas* e *Resíduo* (fórmulas fechadas ortogonais no caso $k \times k$ balanceado; MQO Parcial Tipo II quando há parcelas perdidas).
+- **Fatorial Duplo ($A \times B$ em DIC ou DBC):** estima $SQ_A$, $SQ_B$, $SQ_{A \times B}$ (além de $SQ_{\text{Blocos}}$ em DBC) e $SQ_{\text{Res}}$ (Tipo II para casos desbalanceados). Quando a interação $A \times B$ é significativa ($p_{A \times B} < \alpha$), executa-se automaticamente o **desdobramento completo** dos efeitos simples ($A$ dentro de cada nível $B_j$ com letras minúsculas na coluna; $B$ dentro de cada nível $A_i$ com letras MAIÚSCULAS na linha).
+- **Parcelas Subdivididas (*Split-Plot* em DIC ou DBC):** separa rigorosamente o erro da parcela principal (**Erro A**, testando o Fator A com $\text{CV}_a$) e o erro da subparcela (**Erro B**, testando o Fator B e a interação $A \times B$ com $\text{CV}_b$). No desdobramento de $A$ dentro de cada nível de $B_j$ sob interação significativa, aplica-se o erro composto e os graus de liberdade efetivos pela **aproximação de Satterthwaite (1946)**:
+  $$\text{QM}_{\text{comp}} = \frac{\text{QM}_{\text{Erro A}} + (b - 1)\,\text{QM}_{\text{Erro B}}}{b}, \qquad \nu_{\text{eff}} = \frac{\left(\text{QM}_{\text{Erro A}} + (b - 1)\,\text{QM}_{\text{Erro B}}\right)^2}{\dfrac{\text{QM}_{\text{Erro A}}^2}{\nu_A} + \dfrac{\left((b - 1)\,\text{QM}_{\text{Erro B}}\right)^2}{\nu_B}}$$
+- **Pressupostos da ANOVA:** normalidade dos resíduos pelo teste de **Shapiro-Wilk** e homogeneidade das variâncias pelos testes de **Bartlett** e **Levene (centrado na mediana / Brown-Forsythe)**; todos os $p$-valores da distribuição $F$ usam a função de sobrevivência exata `scipy.stats.f.sf`.
+- **Comparação Múltipla — Teste de Tukey-Kramer ($\alpha = 0{,}05$ ou $0{,}01$):** amplitude estudentizada $q_{\alpha;\,k,\,\nu}$ via `scipy.stats.studentized_range.ppf`, com diferença mínima significativa exata para cada par $(i, j)$ (inclusive para $n_i \ne n_j$ e $\nu_{\text{eff}}$ fracionário):
+  $$\text{DMS}_{ij} = q_{\alpha;\,k,\,\nu}\sqrt{\frac{\text{QM}_{\text{Res}}}{2}\left(\frac{1}{n_i} + \frac{1}{n_j}\right)}$$
 - **Atribuição Exata de Letras (Piepho, 2004):** implementa o algoritmo de inserção e absorção de **cliques maximais** sobre o grafo de não-significância par-a-par, garantindo representação exata mesmo em matrizes de comparações não-contíguas.
 
 ### 5.2 Análise de Talhões Comerciais Sem ANOVA (`3B`)
 - **Dentro de Cada Talhão:** média, mediana, DP, CV%, amplitude interquartil ($\text{IQR} = Q_3 - Q_1$), IUD%, percentuais por zona e correlação linear de Pearson com as coordenadas espaciais ($r_X$, $r_Y$) para detecção de gradientes de fertilidade/relevo.
 - **Comparação Entre Talhões:**
-  - $k = 2$ talhões: **Teste *t* de Welch** (variâncias heterogêneas) e **Mann-Whitney U** bilateral.
+  - $k = 2$ talhões: seleção entre **Teste *t* de Welch** (quando ambos os grupos atendem normalidade por Shapiro-Wilk, $p \ge 0{,}05$) e **Mann-Whitney U** bilateral (caso contrário), evitando inflação do Erro Tipo I.
   - $k \ge 3$ talhões: **Kruskal-Wallis** global seguido de comparações múltiplas par-a-par (Mann-Whitney U) com correção de multiplicidade sequencial de **Holm-Bonferroni (1979)** e letras via Piepho (2004).
 
 ### 5.3 Séries Temporais Multi-Datas e AACVV (`3C`)
@@ -135,5 +139,6 @@ No modo automático, $T_{\text{wet}} = P_5(T_c)$ e $T_{\text{dry}} = P_{95}(T_c)
 - Qi, J., et al. (1994). A modified soil adjusted vegetation index. *Remote Sensing of Environment*, 48(2), 119–126.
 - Rondeaux, G., Steven, M., & Baret, F. (1996). Optimization of soil-adjusted vegetation indices. *Remote Sensing of Environment*, 55(2), 95–107.
 - Rouse, J. W., et al. (1974). Monitoring vegetation systems in the Great Plains with ERTS. *NASA SP-351*, 309–317.
+- Satterthwaite, F. E. (1946). An approximate distribution of estimates of variance components. *Biometrics Bulletin*, 2(6), 110–114.
 - Shaner, G., & Finney, R. E. (1977). The effect of nitrogen fertilization on the expression of slow-mildewing resistance in Knox wheat. *Phytopathology*, 67(8), 1051–1056.
 - Woebbecke, D. M., et al. (1995). Color indices for weed identification under various soil, residue, and lighting conditions. *Transactions of the ASAE*, 38(1), 259–269.

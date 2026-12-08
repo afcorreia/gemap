@@ -4,6 +4,36 @@ Todas as mudanças relevantes deste complemento são registradas neste arquivo, 
 
 ---
 
+## [0.30.0] — 2026-12-08
+
+### Adicionado
+- **Editor Interativo `1D` de Croqui Experimental 2D, Tratamentos e Talhões** (`gui/plot_layout_editor_dialog.py`): alterna entre **Experimento Agronômico** e **Talhões Comerciais** (omitindo `Bloco` e `Tratamento`), permite renomear tratamentos (`T01 → nome real`), configurar colunas `Fator_A`/`Fator_B`, editar grade 2D colorida sincronizada com o canvas do QGIS, casualizar com semente reproduzível (DIC, DBC por linha/coluna, Quadrado Latino e Split-Plot), colar croquis diretamente do Excel (`Ctrl+V`) e gravar transacionalmente preservando todas as colunas `*_Med` já extraídas, com cálculo geodésico de `Area_ha`.
+- **Novos Delineamentos Experimentais Nativos em Python** (`core/stats_ops.py` e `03B`):
+  - **Quadrado Latino (`DQL`)** balanceado e desbalanceado (MQO Tipo II para Tratamento + Linha + Coluna).
+  - **Fatorial Duplo (`A × B` em DIC e DBC)** com desdobramento automático da interação (minúsculas para `A` dentro de `B_j`; MAIÚSCULAS para `B` dentro de `A_i`).
+  - **Parcelas Subdivididas (*Split-Plot* em DIC e DBC)** com Erro A (`CVa`), Erro B (`CVb`) e erro composto / graus de liberdade efetivos pela aproximação de **Satterthwaite (1946)**.
+  - Pressupostos completos (**Shapiro-Wilk**, **Bartlett** e **Levene pela mediana**), **Tukey-Kramer** para grupos desbalanceados com escolha de nível de significância (`α = 5%` ou `1%`) e gerador completo de scripts `ExpDes.pt` (`dic`, `dbc`, `dql`, `fat2.dic`, `fat2.dbc`, `psub2.dic`, `psub2.dbc`).
+- **Produto Único de Relatório — `JSON` Canônico + `PDF Cartográfico Multipáginas (300 DPI)`**:
+  - Manifesto estruturado `ReportBundle` Schema 1.0 (`core/report_bundle.py`) com proveniência `SHA-256`, versões do ambiente e metadados descritivos persistidos no projeto QGIS (`.qgz`).
+  - Motor cartográfico nativo via `QgsPrintLayout` (`core/cartographic_layout.py`): Página 1 em A4 Paisagem (mapa temático real com grade de coordenadas, seta norte SVG, barra de escala métrica, legenda manual e selo institucional GEMAP/Unioeste com DOI) + Páginas 2..N em A4 Retrato (tabelas vetoriais `QgsLayoutItemTextTable` paginadas e gráficos 300 DPI) + botão **"Abrir no Compositor de Impressão do QGIS"**.
+  - Motor gráfico 100% thread-safe (`core/chart_engine.py`, exclusivamente `Figure` + `FigureCanvasAgg`, sem estado global `pyplot`).
+- **Assistente Contextual de Estatística (`3A`/`3B`/`3C`)** (`gui/stats_execution_dialog.py`): exibe somente fatores exigidos pelo delineamento escolhido, detecta automaticamente camadas em modo Talhão e executa de forma assíncrona.
+- **Motor GeoTIFF Tiled/BigTIFF e Overviews** (`core/tile_engine.py`): grava rasters com `TILED=YES`, `COMPRESS=LZW`, `PREDICTOR=2/3`, `BIGTIFF=IF_SAFER`, leitura por janelas e pirâmides automáticas.
+- **Nomes oficiais dos 11 integrantes do GEMAP sincronizados com o ORCID** em `CITATION.cff`, `.zenodo.json` e `README.md`, além de validação cruzada de versão em `scripts/build_zip.py` e novo ícone em alta resolução (`256×256 px`).
+
+### Alterado
+- **Exportações `.xlsx` e `.R` agora são opcionais e desativadas por padrão (`EXPORT_XLSX=False`, `EXPORT_R_SCRIPT=False`)** em `02A–02D`, `03B–03D` e nos assistentes contextuais, podendo ser ativadas antes da execução ou disparadas sob demanda pelos painéis de relatório. Planilhas `.xlsx` opcionais agora incluem estilização OpenXML nativa (`xl/styles.xml`, autofiltro e proteção contra injeção de fórmulas).
+- Execução das Etapas 2 e 3 migrada para `QgsProcessingAlgRunnerTask` (assíncrona com progresso e cancelamento cooperativo) e persistência de configurações do painel lateral no projeto QGIS (`.qgz`).
+
+### Corrigido
+- **`01C` (Importar Polígono):** corrigido erro que subdividia indevidamente uma camada com 1 único polígono comercial mesmo quando `POLY_SUBDIVIDE=False`; agora preserva integralmente geometrias e atributos originais do usuário.
+- **Execução dupla no Assistente Contextual (`execution_dialog.py`)**: eliminada a chamada duplicada de `processing.run` no fluxo de execução.
+- **Área geodésica em CRS geográfico (`EPSG:4326`/`4674`)**: `compute_pixel_area_m2` usa área elipsoidal real (corrigindo contagem/filtragem de plantas daninhas em graus) e vetorização via LUT + `scipy.ndimage.find_objects` acelera extração zonal para $O(N)$.
+- **Histograma Termal (`threshold_dialog.py`)**: converte valores Centikelvin/Decikelvin para `°C` antes do histograma e recorta pela ROI das parcelas selecionadas.
+- **Estatística `03C` e `03D`**: escolha paramétrica/não-paramétrica em `03C`/`03D` guiada por Shapiro-Wilk (eliminando inflação de Erro Tipo I por `min(p_t, p_u)`), propagação correta de `design_mode` (DBC vs DIC) na ANOVA da AACVV em `03D`, detecção robusta de banda Alfa (`gdal.GCI_AlphaBand`) e pré-máscara `NoData` antes do cast `float32`.
+
+---
+
 ## [0.24.0] — 2026-12-04
 
 ### Adicionado

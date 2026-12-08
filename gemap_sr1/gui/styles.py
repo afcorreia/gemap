@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-from qgis.PyQt.QtGui import QPalette
+from ..core.qt_compat import PALETTE_WINDOW
 
 
 def is_dark_theme(widget):
-    bg = widget.palette().color(QPalette.ColorRole.Window)
+    bg = widget.palette().color(PALETTE_WINDOW)
     return bg.lightness() < 128
 
 

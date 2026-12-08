@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Validador de metadados QGIS e empacotador oficial do GEMAP SR1 (.zip).
+"""Validador de metadados QGIS (com checagem cruzada de versões) e empacotador oficial do GEMAP SR1 (.zip).
 
 Uso:
     python3 scripts/build_zip.py
-    python3 scripts/build_zip.py --output ../gemap_sr1_v0.23.0.zip
-    python3 scripts/build_zip.py --set-repo afcorreia/gemap-sr1
+    python3 scripts/build_zip.py --output ../gemap_sr1_v0.30.0.zip
+    python3 scripts/build_zip.py --set-repo afcorreia/gemap
 """
 import argparse
 import configparser
 import glob
+import json
 import os
 import py_compile
 import re
@@ -43,11 +44,46 @@ def read_metadata():
     return cfg["general"]
 
 
+def _validate_cross_file_versions(expected_version):
+    # 1. gemap_sr1/core/version.py
+    ver_py = os.path.join(PLUGIN_DIR, "core", "version.py")
+    if os.path.isfile(ver_py):
+        txt = open(ver_py, "r", encoding="utf-8").read()
+        m = re.search(r'PLUGIN_VERSION\s*=\s*"([^"]+)"', txt)
+        if not m or m.group(1).strip() != expected_version:
+            found = m.group(1) if m else "ausente"
+            raise ValueError(
+                f"Divergência de versão em gemap_sr1/core/version.py ({found} != {expected_version})."
+            )
+
+    # 2. CITATION.cff
+    cff_path = os.path.join(REPO_ROOT, "CITATION.cff")
+    if os.path.isfile(cff_path):
+        txt = open(cff_path, "r", encoding="utf-8").read()
+        m = re.search(r'^version:\s*"?([^"\n]+)"?', txt, flags=re.MULTILINE)
+        if not m or m.group(1).strip() != expected_version:
+            found = m.group(1) if m else "ausente"
+            raise ValueError(f"Divergência de versão em CITATION.cff ({found} != {expected_version}).")
+
+    # 3. .zenodo.json
+    zen_path = os.path.join(REPO_ROOT, ".zenodo.json")
+    if os.path.isfile(zen_path):
+        with open(zen_path, "r", encoding="utf-8") as fh:
+            zdata = json.load(fh)
+        if str(zdata.get("version", "")).strip() != expected_version:
+            raise ValueError(
+                f"Divergência de versão em .zenodo.json ({zdata.get('version')} != {expected_version})."
+            )
+
+
 def validate_plugin():
     meta = read_metadata()
     missing = [k for k in REQUIRED_METADATA_KEYS if not meta.get(k, "").strip()]
     if missing:
         raise ValueError(f"Campos obrigatórios ausentes em metadata.txt: {', '.join(missing)}")
+
+    version = meta["version"].strip()
+    _validate_cross_file_versions(version)
 
     lic_path = os.path.join(PLUGIN_DIR, "LICENSE")
     if not os.path.isfile(lic_path):
@@ -84,6 +120,7 @@ def update_repo_slug(new_slug):
         METADATA_PATH,
         os.path.join(REPO_ROOT, "CITATION.cff"),
         os.path.join(REPO_ROOT, "README.md"),
+        os.path.join(REPO_ROOT, ".zenodo.json"),
     ]
     for path in targets:
         if os.path.isfile(path):
@@ -118,7 +155,7 @@ def build_zip(out_zip_path=None):
                 count_files += 1
 
     size_b = os.path.getsize(out_zip_path)
-    print(f"Validação OK ({n_py} arquivos .py compilados).")
+    print(f"Validação OK (v{version} consistente em metadata/version/CITATION/zenodo; {n_py} arquivos .py compilados).")
     print(f"Pacote gerado: {out_zip_path} ({count_files} arquivos, {size_b} bytes)")
     return out_zip_path
 
@@ -126,7 +163,7 @@ def build_zip(out_zip_path=None):
 def main():
     parser = argparse.ArgumentParser(description="Valida e empacota o complemento QGIS GEMAP SR1.")
     parser.add_argument("--output", "-o", default=None, help="Caminho de saída do arquivo .zip.")
-    parser.add_argument("--set-repo", default=None, help="Altera o slug GitHub (ex.: afcorreia/gemap-sr1) em metadata.txt, CITATION.cff e README.md.")
+    parser.add_argument("--set-repo", default=None, help="Altera o slug GitHub (ex.: afcorreia/gemap) em metadata.txt, CITATION.cff, .zenodo.json e README.md.")
     args = parser.parse_args()
 
     if args.set_repo:

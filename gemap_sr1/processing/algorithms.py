@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import math
 import os
+import random
 import shutil
 import numpy as np
 from osgeo import gdal
@@ -8,6 +9,7 @@ import processing
 from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsFeature,
+    QgsFields,
     QgsFillSymbol,
     QgsGeometry,
     QgsPointXY,
@@ -34,6 +36,15 @@ from qgis.core import (
     QgsVectorLayer,
 )
 from ..core.band_stacker import discover_bands_in_source
+from ..core.cartographic_layout import export_bundle_to_cartographic_pdf
+from ..core.chart_engine import (
+    HAS_MPL_ENGINE,
+    render_between_fields_chart,
+    render_factorial_or_splitplot_chart,
+    render_time_series_chart,
+    render_unifactor_chart,
+    render_within_field_chart,
+)
 from ..core.exporters import (
     r_escape_string,
     r_quote_col,
@@ -59,29 +70,13 @@ from ..core.qt_compat import (
     cleanup_temp_workspace,
     make_temp_workspace,
 )
-from ..core.stats_ops import (
-    run_anova_and_tukey,
-    run_between_fields_analysis,
-    run_time_series_analysis,
-    run_within_field_analysis,
-)
-from ..core.vector_ops import (
-    apply_edge_buffer_to_layer,
-    apply_plot_summary_style,
-    assign_block_treat,
-    build_design_fields,
-    configure_fast_layer_rendering,
-    ensure_matching_crs,
-    generate_bilinear_grid,
-    prepare_metric_buffered_plots,
-    warn_if_geographic_crs,
-)
 from ..core.raster_ops import (
     ALL_INDICES_LIST,
     apply_raster_qml_style,
     calc_idx,
     classify_std_sieve,
     clip_raster_by_mask_safe,
+    convert_thermal_array_to_celsius,
     detect_and_count_weeds,
     export_plot_stats,
     export_single_metric_plot_stats,
@@ -96,14 +91,36 @@ from ..core.raster_ops import (
     save_geotiff,
     save_rdylgn_qml,
 )
-
-try:
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    HAS_MPL = True
-except ImportError:
-    HAS_MPL = False
+from ..core.report_bundle import (
+    build_clean_report_stem,
+    create_report_bundle,
+    save_report_bundle_json,
+)
+from ..core.stats_ops import (
+    STRUCTURAL_NON_RESPONSE_FIELDS,
+    build_expdes_r_commands,
+    run_anova_and_tukey,
+    run_between_fields_analysis,
+    run_factorial2_anova,
+    run_latin_square_anova,
+    run_splitplot_anova,
+    run_time_series_analysis,
+    run_within_field_analysis,
+)
+from ..core.vector_ops import (
+    AREA_MODE_EXPERIMENTO,
+    AREA_MODE_TALHAO,
+    apply_plot_summary_style,
+    assign_block_treat,
+    build_design_fields,
+    compute_feature_area_ha,
+    configure_fast_layer_rendering,
+    generate_bilinear_grid,
+    infer_vector_area_mode,
+    prepare_metric_buffered_plots,
+    warn_if_geographic_crs,
+)
+from ..core.version import PLUGIN_VERSION
 
 _POST_PROCESSORS_KEEPALIVE = []
 _ACTIVE_REPORT_DIALOGS = []
@@ -126,11 +143,124 @@ def clear_runtime_caches():
     _ACTIVE_REPORT_DIALOGS.clear()
 
 
+def _check_canceled(feedback):
+    if feedback is not None and feedback.isCanceled():
+        raise QgsProcessingException("Processamento cancelado pelo usuário.")
+
+
+def _set_progress(feedback, pct):
+    if feedback is not None:
+        try:
+            feedback.setProgress(max(0, min(100, int(pct))))
+        except Exception:
+            pass
+
+
+def _get_qgis_iface():
+    try:
+        from qgis.utils import iface as _q_iface
+        return _q_iface
+    except Exception:
+        return None
+
+
 def _fmt_ddmmaa_slash(d6):
     s = "".join(ch for ch in str(d6 or "") if ch.isdigit())
     if len(s) == 6:
         return f"{s[:2]}/{s[2:4]}/{s[4:6]}"
     return str(d6 or "")
+
+
+def _detect_alpha_band_index(ds, orig_bcount, clipped_with_alpha):
+    if ds is None:
+        return None
+    total_bands = ds.RasterCount
+    for b_i in range(1, total_bands + 1):
+        try:
+            if ds.GetRasterBand(b_i).GetColorInterpretation() == gdal.GCI_AlphaBand:
+                return b_i
+        except Exception:
+            pass
+    if clipped_with_alpha and orig_bcount > 0 and total_bands > orig_bcount:
+        return total_bands
+    return None
+
+
+def _read_band_float32_masked(ds, band_idx, alpha_idx=None):
+    bnd = ds.GetRasterBand(int(band_idx))
+    nd = bnd.GetNoDataValue()
+    raw = bnd.ReadAsArray()
+    if raw is None:
+        raise QgsProcessingException(f"Falha ao ler banda {band_idx} do raster.")
+    mask_nd = np.zeros(raw.shape, dtype=bool)
+    if np.issubdtype(raw.dtype, np.floating):
+        mask_nd |= ~np.isfinite(raw)
+        if nd is not None and math.isfinite(float(nd)):
+            mask_nd |= np.isclose(raw, float(nd), rtol=0.0, atol=1e-6)
+    elif nd is not None and math.isfinite(float(nd)):
+        mask_nd |= (raw == nd)
+    arr = raw.astype(np.float32)
+    arr[mask_nd] = np.nan
+    if alpha_idx is not None and 1 <= int(alpha_idx) <= ds.RasterCount and int(alpha_idx) != int(band_idx):
+        ab = ds.GetRasterBand(int(alpha_idx)).ReadAsArray()
+        if ab is not None and ab.shape == arr.shape:
+            arr = np.where(ab > 0, arr, np.nan)
+    arr = np.where(arr <= -9000.0, np.nan, arr)
+    return arr
+
+
+def _find_matching_raster_in_project(project, vl=None, parsed_idx="", img_date=""):
+    if project is None:
+        return None
+    rasters = [
+        lyr for lyr in project.mapLayers().values()
+        if isinstance(lyr, QgsRasterLayer) and lyr.isValid()
+    ]
+    if not rasters:
+        return None
+    idx_l = str(parsed_idx or "").lower()
+    dt_l = str(img_date or "").lower()
+    if idx_l and dt_l:
+        for r in rasters:
+            nm = r.name().lower()
+            if idx_l in nm and dt_l in nm:
+                return r
+    if idx_l:
+        for r in rasters:
+            if idx_l in r.name().lower():
+                return r
+    root = project.layerTreeRoot()
+    for r in rasters:
+        node = root.findLayer(r.id()) if root is not None else None
+        if node is not None and node.isVisible():
+            return r
+    return rasters[0]
+
+
+def _build_spatial_context(vl=None, rl=None):
+    ctx = {}
+    if vl is not None and hasattr(vl, "isValid") and vl.isValid():
+        crs = vl.crs()
+        ext = vl.extent()
+        ctx.update({
+            "layer_name": vl.name(),
+            "feature_count": int(vl.featureCount()),
+            "area_mode": infer_vector_area_mode(vl),
+            "crs_authid": crs.authid() if crs.isValid() else "",
+            "crs_description": crs.description() if crs.isValid() else "",
+            "extent": [
+                round(float(ext.xMinimum()), 6),
+                round(float(ext.yMinimum()), 6),
+                round(float(ext.xMaximum()), 6),
+                round(float(ext.yMaximum()), 6),
+            ],
+        })
+    if rl is not None and hasattr(rl, "isValid") and rl.isValid():
+        ctx["raster_name"] = rl.name()
+        if not ctx.get("crs_authid") and rl.crs().isValid():
+            ctx["crs_authid"] = rl.crs().authid()
+            ctx["crs_description"] = rl.crs().description()
+    return ctx
 
 
 def _check_preflight_or_raise(report, feedback):
@@ -186,6 +316,17 @@ CROP_PROFILES_LIST = [
     "6 - Mandioca: Brotacao, Falhas de Estande e Dossel",
 ]
 
+EXPERIMENTAL_DESIGNS_LIST = [
+    "0 - DIC (Delineamento Inteiramente Casualizado)",
+    "1 - DBC (Delineamento em Blocos Casualizados)",
+    "2 - DQL (Delineamento em Quadrado Latino)",
+    "3 - Fatorial Duplo (A x B) em DIC",
+    "4 - Fatorial Duplo (A x B) em DBC",
+    "5 - Parcelas Subdivididas (Split-Plot) em DIC",
+    "6 - Parcelas Subdivididas (Split-Plot) em DBC",
+    "7 - Outros Delineamentos (Exportar Script R / ExpDes.pt)",
+]
+
 
 class RasterStylePostProcessor(QgsProcessingLayerPostProcessorInterface):
     def __init__(self, vmin, vmax, invert=False, qml_path=None):
@@ -239,14 +380,26 @@ class WeedVectorPostProcessor(QgsProcessingLayerPostProcessorInterface):
 
 
 def add_common_grid_params(alg):
+    alg.addParameter(
+        QgsProcessingParameterEnum(
+            "AREA_MODE",
+            "Tipo de Area (Experimento ou Talhoes Comerciais)",
+            [
+                "Experimento Agronomico (Parcelas e Tratamentos)",
+                "Talhoes Comerciais / Zonas de Manejo",
+            ],
+            defaultValue=0,
+        )
+    )
     alg.addParameter(QgsProcessingParameterNumber("N_ROWS", "Numero de Linhas (Blocos B01..Bn)", PARAM_NUM_INT, 4, False, 1))
     alg.addParameter(QgsProcessingParameterNumber("N_COLS", "Numero de Colunas", PARAM_NUM_INT, 5, False, 1))
     alg.addParameter(QgsProcessingParameterNumber("N_TREATS", "Numero de Tratamentos (T01..Tn)", PARAM_NUM_INT, 5, False, 1))
     alg.addParameter(QgsProcessingParameterEnum("TREAT_MODE", "Distribuicao dos Tratamentos", ["Sequencial Ciclico", "Sorteio Casualizado por Linha/Bloco"], defaultValue=0))
+    alg.addParameter(QgsProcessingParameterNumber("RANDOM_SEED", "Semente de Casualizacao (0 = Aleatoria)", PARAM_NUM_INT, 0, False, 0))
     alg.addParameter(QgsProcessingParameterNumber("BUFFER_X", "Espacamento / Corredor X (m)", PARAM_NUM_DOUBLE, 0.5, False, 0.0))
     alg.addParameter(QgsProcessingParameterNumber("BUFFER_Y", "Espacamento / Corredor Y (m)", PARAM_NUM_DOUBLE, 0.5, False, 0.0))
     alg.addParameter(QgsProcessingParameterBoolean("CLOCKWISE_ORDER", "Numeracao em Sentido Horario / Serpentina", True))
-    alg.addParameter(QgsProcessingParameterFeatureSink("OUTPUT", "Saida: Malha de Parcelas Experimentais"))
+    alg.addParameter(QgsProcessingParameterFeatureSink("OUTPUT", "Saida: Malha de Parcelas / Talhoes"))
 
 
 class GemapFieldShape4PtsAlgorithm(QgsProcessingAlgorithm):
@@ -264,7 +417,9 @@ class GemapFieldShape4PtsAlgorithm(QgsProcessingAlgorithm):
         p2 = self.parameterAsPoint(parameters, "PT_2", context, crs)
         p3 = self.parameterAsPoint(parameters, "PT_3", context, crs)
         p4 = self.parameterAsPoint(parameters, "PT_4", context, crs)
-        flds = build_design_fields()
+        area_mode = self.parameterAsEnum(parameters, "AREA_MODE", context)
+        seed = self.parameterAsInt(parameters, "RANDOM_SEED", context)
+        flds = build_design_fields(area_mode=area_mode)
         sink, did = self.parameterAsSink(parameters, "OUTPUT", context, flds, WKB_POLYGON, crs)
         generate_bilinear_grid(
             p1, p2, p3, p4,
@@ -276,6 +431,9 @@ class GemapFieldShape4PtsAlgorithm(QgsProcessingAlgorithm):
             self.parameterAsInt(parameters, "N_TREATS", context),
             self.parameterAsEnum(parameters, "TREAT_MODE", context),
             flds, sink,
+            area_mode=area_mode,
+            seed=(seed if seed > 0 else None),
+            crs=crs,
         )
         return {"OUTPUT": did}
 
@@ -315,7 +473,9 @@ class GemapFieldShapeDimsAlgorithm(QgsProcessingAlgorithm):
         def rot_pt(dx, dy):
             return QgsPointXY(orig.x() + (dx * cos_a - dy * sin_a), orig.y() + (dx * sin_a + dy * cos_a))
 
-        flds = build_design_fields()
+        area_mode = self.parameterAsEnum(parameters, "AREA_MODE", context)
+        seed = self.parameterAsInt(parameters, "RANDOM_SEED", context)
+        flds = build_design_fields(area_mode=area_mode)
         sink, did = self.parameterAsSink(parameters, "OUTPUT", context, flds, WKB_POLYGON, crs)
         generate_bilinear_grid(
             rot_pt(0.0, 0.0), rot_pt(len_x, 0.0), rot_pt(len_x, -wid_y), rot_pt(0.0, -wid_y),
@@ -327,6 +487,9 @@ class GemapFieldShapeDimsAlgorithm(QgsProcessingAlgorithm):
             self.parameterAsInt(parameters, "N_TREATS", context),
             self.parameterAsEnum(parameters, "TREAT_MODE", context),
             flds, sink,
+            area_mode=area_mode,
+            seed=(seed if seed > 0 else None),
+            crs=crs,
         )
         return {"OUTPUT": did}
 
@@ -359,10 +522,12 @@ class GemapFieldShapePolyAlgorithm(QgsProcessingAlgorithm):
         crs = poly_lyr.crs()
         warn_if_geographic_crs(crs, feedback, "subdivisao de poligono com corredores em metros")
         subdiv = self.parameterAsBool(parameters, "POLY_SUBDIVIDE", context)
+        area_mode = self.parameterAsEnum(parameters, "AREA_MODE", context)
         nr = self.parameterAsInt(parameters, "N_ROWS", context)
         nc = self.parameterAsInt(parameters, "N_COLS", context)
         nt = self.parameterAsInt(parameters, "N_TREATS", context)
         tm = self.parameterAsEnum(parameters, "TREAT_MODE", context)
+        seed = self.parameterAsInt(parameters, "RANDOM_SEED", context)
         bx = self.parameterAsDouble(parameters, "BUFFER_X", context)
         by = self.parameterAsDouble(parameters, "BUFFER_Y", context)
         serp = self.parameterAsBool(parameters, "CLOCKWISE_ORDER", context)
@@ -371,10 +536,10 @@ class GemapFieldShapePolyAlgorithm(QgsProcessingAlgorithm):
         if not feats:
             raise QgsProcessingException("Camada poligonal sem feicoes validas.")
 
-        flds = build_design_fields()
-        sink, did = self.parameterAsSink(parameters, "OUTPUT", context, flds, WKB_POLYGON, crs)
+        design_flds = build_design_fields(area_mode=area_mode)
 
-        if subdiv or len(feats) == 1:
+        if subdiv:
+            sink, did = self.parameterAsSink(parameters, "OUTPUT", context, design_flds, WKB_POLYGON, crs)
             union_g = QgsGeometry.unaryUnion([f.geometry() for f in feats])
             obb_res = union_g.orientedMinimumBoundingBox()
             obb_geom = obb_res[0] if isinstance(obb_res, tuple) else obb_res
@@ -392,19 +557,71 @@ class GemapFieldShapePolyAlgorithm(QgsProcessingAlgorithm):
                 bot2 = sorted(s_y[2:], key=lambda p: p.x())
                 p1, p2 = top2[0], top2[1]
                 p4, p3 = bot2[0], bot2[1]
-            generate_bilinear_grid(p1, p2, p3, p4, nr, nc, bx, by, serp, nt, tm, flds, sink)
+            generate_bilinear_grid(
+                p1, p2, p3, p4, nr, nc, bx, by, serp, nt, tm, design_flds, sink,
+                area_mode=area_mode,
+                seed=(seed if seed > 0 else None),
+                crs=crs,
+            )
         else:
+            # Preserva geometrias e atributos originais (inclusive para 1 único talhão comercial)
+            merged_flds = QgsFields()
+            existing_names = set()
+            for orig_fld in poly_lyr.fields():
+                merged_flds.append(orig_fld)
+                existing_names.add(orig_fld.name())
+            for dfld in design_flds:
+                if dfld.name() not in existing_names:
+                    merged_flds.append(dfld)
+                    existing_names.add(dfld.name())
+
+            sink, did = self.parameterAsSink(parameters, "OUTPUT", context, merged_flds, WKB_POLYGON, crs)
+            orig_field_names = poly_lyr.fields().names()
+            out_field_names = merged_flds.names()
+
             items = [(f, f.geometry().centroid().asPoint().x(), f.geometry().centroid().asPoint().y()) for f in feats]
             items.sort(key=lambda it: (-round(it[2], 2), round(it[1], 2)))
-            pid = 1
             rng_cache = {}
-            for idx, (orig_f, _, _) in enumerate(items):
-                blk, trt, cod = assign_block_treat(pid, (idx // nc) + 1, (idx % nc) + 1, nr, nc, nt, tm, rng_cache)
-                ft = QgsFeature(flds)
+            rng = random.Random(int(seed)) if (seed is not None and int(seed) > 0) else random.Random()
+
+            def _is_empty(val):
+                return val is None or str(val).strip() == "" or str(val).upper() == "NULL"
+
+            for pid, (orig_f, _, _) in enumerate(items, 1):
+                vals_map = {fn: orig_f[fn] for fn in orig_field_names}
+                area_ha = compute_feature_area_ha(orig_f.geometry(), crs=crs)
+                if int(area_mode) == AREA_MODE_TALHAO:
+                    defaults = {
+                        "Plot_ID": pid,
+                        "Talhao": f"Talhao_{pid:02d}",
+                        "Cultivar": "",
+                        "Safra": "",
+                        "Zona_Manejo": "",
+                        "Area_ha": area_ha,
+                        "Codigo": f"TAL_{pid:03d}",
+                    }
+                else:
+                    r_pos = ((pid - 1) // max(1, nc)) + 1
+                    c_pos = ((pid - 1) % max(1, nc)) + 1
+                    blk, trt, cod = assign_block_treat(pid, r_pos, c_pos, nr, nc, nt, tm, rng_cache, rng=rng)
+                    defaults = {
+                        "Plot_ID": pid,
+                        "Linha": r_pos,
+                        "Coluna": c_pos,
+                        "Bloco": blk,
+                        "Tratamento": trt,
+                        "Trat_Cod": trt,
+                        "Codigo": cod,
+                        "Area_ha": area_ha,
+                    }
+                for dk, dv in defaults.items():
+                    if dk not in vals_map or _is_empty(vals_map.get(dk)):
+                        vals_map[dk] = dv
+
+                ft = QgsFeature(merged_flds)
                 ft.setGeometry(orig_f.geometry())
-                ft.setAttributes([pid, (idx // nc) + 1, (idx % nc) + 1, blk, trt, cod])
+                ft.setAttributes([vals_map.get(fn) for fn in out_field_names])
                 sink.addFeature(ft)
-                pid += 1
 
         return {"OUTPUT": did}
 
@@ -465,9 +682,11 @@ class GemapUnifiedPipelineAlgorithm(QgsProcessingAlgorithm):
     MEDIAN_KERNEL = "MEDIAN_KERNEL"
     SIEVE_PIXELS = "SIEVE_PIXELS"
     GROUP_OUTPUTS = "GROUP_OUTPUTS"
+    EXPORT_XLSX = "EXPORT_XLSX"
     OUTPUT_FOLDER = "OUTPUT_FOLDER"
     OUTPUT_SHAPE = "OUTPUT_SHAPE"
     OUTPUT_XLSX = "OUTPUT_XLSX"
+    OUTPUT_JSON = "OUTPUT_JSON"
 
     def __init__(self):
         super().__init__()
@@ -544,19 +763,24 @@ class GemapUnifiedPipelineAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterNumber(self.MEDIAN_KERNEL, "Janela Mediana", PARAM_NUM_INT, 3, False, 3, 15))
         self.addParameter(QgsProcessingParameterNumber(self.SIEVE_PIXELS, "Minimo de Pixels Isolados (Sieve)", PARAM_NUM_INT, 25, False, 2, 5000))
         self.addParameter(QgsProcessingParameterBoolean(self.GROUP_OUTPUTS, "Agrupar Camadas Geradas no Topo do Projeto (Subpastas + GPKG Unico)", True))
+        self.addParameter(QgsProcessingParameterBoolean(self.EXPORT_XLSX, "Exportar Planilha Excel (.xlsx) [Opcional]", False))
         self.addParameter(QgsProcessingParameterFolderDestination(self.OUTPUT_FOLDER, "Saida: Pasta de Resultados"))
         self.addParameter(QgsProcessingParameterVectorDestination(self.OUTPUT_SHAPE, "Saida: Vetor de Parcelas (.gpkg/.shp)", optional=True))
-        self.addParameter(QgsProcessingParameterFileDestination(self.OUTPUT_XLSX, "Saida: Planilha (.xlsx)", fileFilter="Planilha Excel (*.xlsx)", optional=True))
+        self.addParameter(QgsProcessingParameterFileDestination(self.OUTPUT_XLSX, "Saida: Planilha (.xlsx) [Opcional]", fileFilter="Planilha Excel (*.xlsx)", optional=True))
 
     def processAlgorithm(self, parameters, context, feedback):
         self._pending_qmls = []
         self._grouped_payload = None
+        _check_canceled(feedback)
+        _set_progress(feedback, 2)
+
         crop_prof = self.parameterAsEnum(parameters, self.CROP_PROFILE, context)
         rl = self.parameterAsRasterLayer(parameters, self.INPUT_RASTER, context)
         bands_source = self.parameterAsString(parameters, self.INPUT_BANDS_SOURCE, context).strip()
         boa_mode = self.parameterAsEnum(parameters, self.BOA_OFFSET_MODE, context)
         apply_scl = self.parameterAsBool(parameters, self.APPLY_SCL_MASK, context)
         group_outputs = self.parameterAsBool(parameters, self.GROUP_OUTPUTS, context)
+        export_xlsx = self.parameterAsBool(parameters, self.EXPORT_XLSX, context)
 
         using_bands_dir = bool(bands_source)
         if not using_bands_dir and (not rl or not rl.isValid()):
@@ -567,7 +791,6 @@ class GemapUnifiedPipelineAlgorithm(QgsProcessingAlgorithm):
         ebuf_dist = self.parameterAsDouble(parameters, self.EDGE_BUFFER_DIST, context)
         pr = self.parameterAsEnum(parameters, self.SENSOR_PRESET, context)
 
-        # Inspeção Pré-Voo (SRC, densidade de pixels, radiometria, nuvens SCL e offset BOA)
         qa_rep = inspect_inputs(
             raster_source=(bands_source if using_bands_dir else rl),
             input_mode=("bands_folder" if using_bands_dir else "multiband"),
@@ -585,7 +808,6 @@ class GemapUnifiedPipelineAlgorithm(QgsProcessingAlgorithm):
         prof_cfg = resolve_agronomic_profile_defaults(crop_prof, pr)
         pr = prof_cfg["sensor_preset"]
 
-        # Isolamento Drone vs Sentinel-2: sensores não-Sentinel-2 nunca aplicam offset BOA ou máscara SCL
         is_s2_run = bool(pr == 2 or qa_rep.get("metrics", {}).get("is_sentinel2"))
         if not is_s2_run:
             boa_mode = 2
@@ -617,9 +839,7 @@ class GemapUnifiedPipelineAlgorithm(QgsProcessingAlgorithm):
             if self.parameterAsBool(parameters, k, context)
         ]
 
-        # Respeita estritamente apenas os índices efetivamente marcados (+ índices extras explícitos)
         idxs = list(checked_idxs)
-
         ex = self.parameterAsString(parameters, self.EXTRA_INDICES, context)
         if ex:
             for it in ex.split(","):
@@ -663,9 +883,12 @@ class GemapUnifiedPipelineAlgorithm(QgsProcessingAlgorithm):
 
         user_out_shp = self.parameterAsOutputLayer(parameters, self.OUTPUT_SHAPE, context)
         user_out_xlsx = self.parameterAsFileOutput(parameters, self.OUTPUT_XLSX, context)
-        out_xlsx = user_out_xlsx if user_out_xlsx else (
-            os.path.join(relatorios_dir, f"Planilha_Indices_Parcelas_{img_date}.xlsx") if sl_orig else ""
-        )
+        if user_out_xlsx:
+            out_xlsx = user_out_xlsx
+        elif export_xlsx and sl_orig:
+            out_xlsx = os.path.join(relatorios_dir, f"Planilha_Indices_Parcelas_{img_date}.xlsx")
+        else:
+            out_xlsx = ""
 
         target_crs = _crs_from_bands_source(bands_source) if using_bands_dir else rl.crs()
         sl = prepare_metric_buffered_plots(sl_orig, target_crs, use_ebuf, ebuf_dist, context, feedback) if sl_orig else None
@@ -675,8 +898,13 @@ class GemapUnifiedPipelineAlgorithm(QgsProcessingAlgorithm):
         vector_specs = []
         raster_specs = []
         bundle_gpkg = None
+        plot_summary = {}
+        otsu_used_val = None
+        calculated_names = []
 
         try:
+            _check_canceled(feedback)
+            _set_progress(feedback, 12)
             ds, R, G, B, NIR, RE, vm, tmp_workspaces = prepare_clipped_raster_and_bands(
                 rl, sl, pr, in_r, in_g, in_b, in_nir, in_re, out_dir, context, feedback,
                 bands_source_path=(bands_source if using_bands_dir else None),
@@ -684,6 +912,7 @@ class GemapUnifiedPipelineAlgorithm(QgsProcessingAlgorithm):
                 apply_scl_mask=apply_scl,
             )
 
+            _check_canceled(feedback)
             fcv = None
             if rem_soil:
                 try:
@@ -695,13 +924,18 @@ class GemapUnifiedPipelineAlgorithm(QgsProcessingAlgorithm):
                     m_idx = fallback_m
                 mm = np.where(vm, mm_raw, np.nan)
                 thr_otsu = otsu_thr(mm)
+                otsu_used_val = float(thr_otsu)
                 feedback.pushInfo(f"Limiar de Otsu ({m_idx}) calculado: {thr_otsu:.4f}")
                 vg = mm >= thr_otsu
                 fcv = np.where(vm, np.where(vg, 100.0, 0.0), np.nan)
                 vm = vm & vg
+                del mm_raw, mm, vg
 
             metrics = {}
+            total_i = max(1, len(idxs))
             for r_i, name in enumerate(idxs):
+                _check_canceled(feedback)
+                _set_progress(feedback, 20 + int((r_i / float(total_i)) * 50))
                 safe_name = sanitize_filename_token(name, "INDICE")
                 try:
                     idx_raw = calc_idx(name, R, G, B, NIR, RE)
@@ -710,13 +944,19 @@ class GemapUnifiedPipelineAlgorithm(QgsProcessingAlgorithm):
                     continue
 
                 arr = np.where(vm, idx_raw, np.nan)
+                del idx_raw
                 tif = os.path.join(rasters_dir, f"{safe_name}_{img_date}.tif")
                 qml_file = os.path.splitext(tif)[0] + ".qml"
                 save_geotiff(tif, arr, ds, -9999.0)
                 cls_a, gm, gs, p2, p98 = classify_std_sieve(
                     arr, k_std, fmode, mk, spx, ds, out_tif=None, manual_bounds=manual_bounds
                 )
-                metrics[safe_name] = (arr, cls_a)
+                calculated_names.append(safe_name)
+                if sl is not None:
+                    metrics[safe_name] = (arr, cls_a)
+                else:
+                    # Sem camada vetorial, libera imediatamente cada matriz da RAM
+                    del arr, cls_a
                 self._pending_qmls.append((tif, qml_file, p2, p98, False))
 
                 r_spec = {
@@ -737,18 +977,21 @@ class GemapUnifiedPipelineAlgorithm(QgsProcessingAlgorithm):
                     context.addLayerToLoadOnCompletion(tif, r_details)
 
             if sl:
+                _check_canceled(feedback)
+                _set_progress(feedback, 74)
                 grid_cache = rasterize_plots_grid(sl, ds, all_touched=bool(qa_adj.get("use_all_touched")))
-                if out_xlsx:
-                    export_plot_stats(
-                        sl, None, out_xlsx, ds, metrics, fcv,
-                        adv_metrics=adv_m, weed_mask=None, precomputed_grid=grid_cache
-                    )
+                plot_summary = export_plot_stats(
+                    sl, None, out_xlsx or None, ds, metrics, fcv,
+                    adv_metrics=adv_m, weed_mask=None, precomputed_grid=grid_cache
+                ) or {}
                 if metrics:
-                    # Opção B: consolida todas as tabelas vetoriais da execução em um único GeoPackage anti-lock
                     bundle_gpkg = resolve_unlocked_gpkg_path(
                         vetores_dir, f"GEMAP_{img_date}.gpkg", context.project()
                     )
+                    m_total = max(1, len(metrics))
                     for idx_i, (m_key, m_tup) in enumerate(metrics.items()):
+                        _check_canceled(feedback)
+                        _set_progress(feedback, 78 + int((idx_i / float(m_total)) * 18))
                         tbl_name = f"{m_key}_{img_date}"
                         export_single_metric_plot_stats(
                             sl,
@@ -795,6 +1038,40 @@ class GemapUnifiedPipelineAlgorithm(QgsProcessingAlgorithm):
             for ws_clean in tmp_workspaces:
                 cleanup_temp_workspace(ws_clean)
 
+        # Manifesto JSON canônico da extração (sempre gerado; XLSX opcional)
+        src_paths = [bands_source if using_bands_dir else (rl.source().split("|")[0] if rl else "")]
+        if sl_orig:
+            src_paths.append(sl_orig.source().split("|")[0])
+        json_path = os.path.join(relatorios_dir, f"Relatorio_Extracao_Indices_{img_date}.json")
+        ext_bundle = create_report_bundle(
+            scope="EXTRACAO",
+            index_name=(calculated_names[0] if len(calculated_names) == 1 else "INDICES"),
+            date_tag=img_date,
+            results={
+                "indices_calculated": calculated_names,
+                "otsu_threshold": otsu_used_val,
+                "n_plots": plot_summary.get("n_plots", 0),
+                "summary_headers": plot_summary.get("summary_headers", []),
+                "summary_rows": plot_summary.get("summary_rows", []),
+                "rasters": [r["path"] for r in raster_specs],
+                "gpkg_bundle": bundle_gpkg or "",
+            },
+            spatial_context=_build_spatial_context(sl_orig, rl),
+            qa_summary=qa_rep.get("metrics", {}),
+            processing_params={
+                "crop_profile": crop_prof,
+                "sensor_preset": pr,
+                "remove_soil": rem_soil,
+                "mask_index": m_idx,
+                "filter_mode": fmode,
+                "export_xlsx": bool(out_xlsx),
+            },
+            source_paths=src_paths,
+            optional_outputs={"xlsx": out_xlsx} if (sl and out_xlsx and os.path.exists(out_xlsx)) else {},
+        )
+        save_report_bundle_json(ext_bundle, json_path)
+        _set_progress(feedback, 100)
+
         if group_outputs and (vector_specs or raster_specs):
             prof_short = CROP_PROFILES_LIST[crop_prof].split("-", 1)[-1].split(":")[0].strip() if 0 <= crop_prof < len(CROP_PROFILES_LIST) else "Indices"
             self._grouped_payload = {
@@ -803,12 +1080,12 @@ class GemapUnifiedPipelineAlgorithm(QgsProcessingAlgorithm):
                 "rasters": raster_specs,
             }
 
-        res = {self.OUTPUT_FOLDER: out_dir}
+        res = {self.OUTPUT_FOLDER: out_dir, self.OUTPUT_JSON: json_path}
         if sl and user_out_shp:
             res[self.OUTPUT_SHAPE] = user_out_shp
         elif sl and bundle_gpkg and not group_outputs:
             res[self.OUTPUT_SHAPE] = bundle_gpkg
-        if sl and out_xlsx:
+        if sl and out_xlsx and os.path.exists(out_xlsx):
             res[self.OUTPUT_XLSX] = out_xlsx
         return res
 
@@ -862,9 +1139,11 @@ class GemapWeedsAlgorithm(QgsProcessingAlgorithm):
     WEED_MAX_M2 = "WEED_MAX_M2"
     CALC_FCV = "CALC_FCV"
     GROUP_OUTPUTS = "GROUP_OUTPUTS"
+    EXPORT_XLSX = "EXPORT_XLSX"
     OUTPUT_FOLDER = "OUTPUT_FOLDER"
     OUTPUT_SHAPE = "OUTPUT_SHAPE"
     OUTPUT_XLSX = "OUTPUT_XLSX"
+    OUTPUT_JSON = "OUTPUT_JSON"
 
     def __init__(self):
         super().__init__()
@@ -901,12 +1180,16 @@ class GemapWeedsAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterNumber(self.WEED_MAX_M2, "Area Maxima de Mancha Individual (m2)", PARAM_NUM_DOUBLE, 2.50, False, 0.01, 100.0))
         self.addParameter(QgsProcessingParameterBoolean(self.CALC_FCV, "Incluir Cobertura Vegetal Geral da Parcela (FCV_Pct / Solo_Sup_Pct)", True))
         self.addParameter(QgsProcessingParameterBoolean(self.GROUP_OUTPUTS, "Agrupar Camadas Geradas no Topo do Projeto (Subpastas + GPKG Unico)", True))
+        self.addParameter(QgsProcessingParameterBoolean(self.EXPORT_XLSX, "Exportar Planilha Excel (.xlsx) [Opcional]", False))
         self.addParameter(QgsProcessingParameterFolderDestination(self.OUTPUT_FOLDER, "Saida: Pasta de Focos de Daninhas"))
         self.addParameter(QgsProcessingParameterVectorDestination(self.OUTPUT_SHAPE, "Saida: Vetor de Parcelas com Dan_Cont/Dan_Pct", optional=True))
-        self.addParameter(QgsProcessingParameterFileDestination(self.OUTPUT_XLSX, "Saida: Planilha (.xlsx)", fileFilter="Planilha Excel (*.xlsx)", optional=True))
+        self.addParameter(QgsProcessingParameterFileDestination(self.OUTPUT_XLSX, "Saida: Planilha (.xlsx) [Opcional]", fileFilter="Planilha Excel (*.xlsx)", optional=True))
 
     def processAlgorithm(self, parameters, context, feedback):
         self._grouped_payload = None
+        _check_canceled(feedback)
+        _set_progress(feedback, 5)
+
         rl = self.parameterAsRasterLayer(parameters, self.INPUT_RASTER, context)
         bands_source = self.parameterAsString(parameters, self.INPUT_BANDS_SOURCE, context).strip()
         using_bands_dir = bool(bands_source)
@@ -927,6 +1210,7 @@ class GemapWeedsAlgorithm(QgsProcessingAlgorithm):
         w_max_m2 = self.parameterAsDouble(parameters, self.WEED_MAX_M2, context)
         calc_fcv = self.parameterAsBool(parameters, self.CALC_FCV, context)
         group_outputs = self.parameterAsBool(parameters, self.GROUP_OUTPUTS, context)
+        export_xlsx = self.parameterAsBool(parameters, self.EXPORT_XLSX, context)
 
         qa_rep = inspect_inputs(
             raster_source=(bands_source if using_bands_dir else rl),
@@ -945,9 +1229,12 @@ class GemapWeedsAlgorithm(QgsProcessingAlgorithm):
 
         user_out_shp = self.parameterAsOutputLayer(parameters, self.OUTPUT_SHAPE, context)
         user_out_xlsx = self.parameterAsFileOutput(parameters, self.OUTPUT_XLSX, context)
-        out_xlsx = user_out_xlsx if user_out_xlsx else (
-            os.path.join(relatorios_dir, f"Planilha_Plantas_Daninhas_{img_date}.xlsx") if sl_orig else ""
-        )
+        if user_out_xlsx:
+            out_xlsx = user_out_xlsx
+        elif export_xlsx and sl_orig:
+            out_xlsx = os.path.join(relatorios_dir, f"Planilha_Plantas_Daninhas_{img_date}.xlsx")
+        else:
+            out_xlsx = ""
 
         target_crs = _crs_from_bands_source(bands_source) if using_bands_dir else rl.crs()
         sl = prepare_metric_buffered_plots(sl_orig, target_crs, use_ebuf, ebuf_dist, context, feedback) if sl_orig else None
@@ -958,14 +1245,20 @@ class GemapWeedsAlgorithm(QgsProcessingAlgorithm):
         vector_specs = []
         tmp_workspaces = []
         ds = None
+        plot_summary = {}
+        weed_px_total = 0
 
         try:
+            _check_canceled(feedback)
+            _set_progress(feedback, 20)
             ds, R, G, B, NIR, RE, vm, tmp_workspaces = prepare_clipped_raster_and_bands(
                 rl, sl, pr, in_r, in_g, in_b, in_nir, in_re, out_dir, context, feedback,
                 bands_source_path=(bands_source if using_bands_dir else None),
                 boa_offset_mode=2,
                 apply_scl_mask=False,
             )
+            _check_canceled(feedback)
+            _set_progress(feedback, 45)
             mm = np.where(vm, calc_idx(m_idx, R, G, B, NIR, RE), np.nan)
             vg = mm >= otsu_thr(mm)
             fcv = np.where(vm, np.where(vg, 100.0, 0.0), np.nan) if calc_fcv else None
@@ -974,6 +1267,7 @@ class GemapWeedsAlgorithm(QgsProcessingAlgorithm):
                 mm, vm & vg, ds, bundle_gpkg, w_min_cm2, w_max_m2, context, feedback,
                 layer_name=foci_tbl, append_to_gpkg=False,
             )
+            weed_px_total = int(np.sum(weed_mask_arr > 0)) if weed_mask_arr is not None else 0
             if os.path.exists(wgpkg_out):
                 f_uri = f"{wgpkg_out}|layername={foci_tbl}"
                 vector_specs.append({"uri": f_uri, "name": foci_tbl, "kind": "weed_foci", "metric": None, "visible": True})
@@ -985,11 +1279,13 @@ class GemapWeedsAlgorithm(QgsProcessingAlgorithm):
                     context.addLayerToLoadOnCompletion(f_uri, w_details)
 
             if sl:
-                export_plot_stats(
-                    sl, bundle_gpkg, out_xlsx, ds, {}, fcv,
+                _check_canceled(feedback)
+                _set_progress(feedback, 75)
+                plot_summary = export_plot_stats(
+                    sl, bundle_gpkg, out_xlsx or None, ds, {}, fcv,
                     adv_metrics=False, weed_mask=weed_mask_arr,
                     layer_name=plots_tbl, overwrite_file=False,
-                )
+                ) or {}
                 p_uri = f"{bundle_gpkg}|layername={plots_tbl}"
                 vector_specs.insert(0, {"uri": p_uri, "name": plots_tbl, "kind": "plot", "metric": None, "visible": True})
                 if not group_outputs:
@@ -1007,6 +1303,31 @@ class GemapWeedsAlgorithm(QgsProcessingAlgorithm):
             for ws_clean in tmp_workspaces:
                 cleanup_temp_workspace(ws_clean)
 
+        json_path = os.path.join(relatorios_dir, f"Relatorio_Extracao_Daninhas_{img_date}.json")
+        src_paths = [bands_source if using_bands_dir else (rl.source().split("|")[0] if rl else "")]
+        if sl_orig:
+            src_paths.append(sl_orig.source().split("|")[0])
+        w_bundle = create_report_bundle(
+            scope="EXTRACAO",
+            index_name="DANINHAS",
+            date_tag=img_date,
+            results={
+                "mask_index": m_idx,
+                "weed_pixels": weed_px_total,
+                "n_plots": plot_summary.get("n_plots", 0),
+                "summary_headers": plot_summary.get("summary_headers", []),
+                "summary_rows": plot_summary.get("summary_rows", []),
+                "gpkg_bundle": bundle_gpkg,
+            },
+            spatial_context=_build_spatial_context(sl_orig, rl),
+            qa_summary=qa_rep.get("metrics", {}),
+            processing_params={"weed_min_cm2": w_min_cm2, "weed_max_m2": w_max_m2, "calc_fcv": calc_fcv, "export_xlsx": bool(out_xlsx)},
+            source_paths=src_paths,
+            optional_outputs={"xlsx": out_xlsx} if (sl and out_xlsx and os.path.exists(out_xlsx)) else {},
+        )
+        save_report_bundle_json(w_bundle, json_path)
+        _set_progress(feedback, 100)
+
         if group_outputs and vector_specs:
             self._grouped_payload = {
                 "title": f"GEMAP SR1 — {_fmt_ddmmaa_slash(img_date)} (Plantas Daninhas)",
@@ -1014,12 +1335,12 @@ class GemapWeedsAlgorithm(QgsProcessingAlgorithm):
                 "rasters": [],
             }
 
-        res = {self.OUTPUT_FOLDER: out_dir}
+        res = {self.OUTPUT_FOLDER: out_dir, self.OUTPUT_JSON: json_path}
         if sl and user_out_shp:
             res[self.OUTPUT_SHAPE] = user_out_shp
         elif sl and not group_outputs:
             res[self.OUTPUT_SHAPE] = bundle_gpkg
-        if sl and out_xlsx:
+        if sl and out_xlsx and os.path.exists(out_xlsx):
             res[self.OUTPUT_XLSX] = out_xlsx
         return res
 
@@ -1075,9 +1396,11 @@ class GemapDJIThermalAlgorithm(QgsProcessingAlgorithm):
     MEDIAN_KERNEL = "MEDIAN_KERNEL"
     SIEVE_PIXELS = "SIEVE_PIXELS"
     GROUP_OUTPUTS = "GROUP_OUTPUTS"
+    EXPORT_XLSX = "EXPORT_XLSX"
     OUTPUT_FOLDER = "OUTPUT_FOLDER"
     OUTPUT_SHAPE = "OUTPUT_SHAPE"
     OUTPUT_XLSX = "OUTPUT_XLSX"
+    OUTPUT_JSON = "OUTPUT_JSON"
 
     def __init__(self):
         super().__init__()
@@ -1108,13 +1431,17 @@ class GemapDJIThermalAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterNumber(self.MEDIAN_KERNEL, "Janela Mediana", PARAM_NUM_INT, 3, False, 3, 15))
         self.addParameter(QgsProcessingParameterNumber(self.SIEVE_PIXELS, "Minimo Sieve", PARAM_NUM_INT, 25, False, 2, 5000))
         self.addParameter(QgsProcessingParameterBoolean(self.GROUP_OUTPUTS, "Agrupar Camadas Geradas no Topo do Projeto (Subpastas + GPKG Unico)", True))
+        self.addParameter(QgsProcessingParameterBoolean(self.EXPORT_XLSX, "Exportar Planilha Excel (.xlsx) [Opcional]", False))
         self.addParameter(QgsProcessingParameterFolderDestination(self.OUTPUT_FOLDER, "Saida: Pasta Termal"))
         self.addParameter(QgsProcessingParameterVectorDestination(self.OUTPUT_SHAPE, "Saida: Vetor Termal por Parcela (.gpkg/.shp)", optional=True))
-        self.addParameter(QgsProcessingParameterFileDestination(self.OUTPUT_XLSX, "Saida: Planilha Eletronica Termal (.xlsx)", fileFilter="Planilha Excel (*.xlsx)", optional=True))
+        self.addParameter(QgsProcessingParameterFileDestination(self.OUTPUT_XLSX, "Saida: Planilha Eletronica Termal (.xlsx) [Opcional]", fileFilter="Planilha Excel (*.xlsx)", optional=True))
 
     def processAlgorithm(self, parameters, context, feedback):
         self._pending_qmls = []
         self._grouped_payload = None
+        _check_canceled(feedback)
+        _set_progress(feedback, 5)
+
         tl = self.parameterAsRasterLayer(parameters, self.INPUT_THERMAL, context)
         if not tl or not tl.isValid():
             raise QgsProcessingException("Selecione uma camada termal valida.")
@@ -1145,6 +1472,7 @@ class GemapDJIThermalAlgorithm(QgsProcessingAlgorithm):
         mk = self.parameterAsInt(parameters, self.MEDIAN_KERNEL, context)
         spx = self.parameterAsInt(parameters, self.SIEVE_PIXELS, context)
         group_outputs = self.parameterAsBool(parameters, self.GROUP_OUTPUTS, context)
+        export_xlsx = self.parameterAsBool(parameters, self.EXPORT_XLSX, context)
 
         qa_rep = inspect_inputs(
             raster_source=tl,
@@ -1165,9 +1493,12 @@ class GemapDJIThermalAlgorithm(QgsProcessingAlgorithm):
 
         user_out_shp = self.parameterAsOutputLayer(parameters, self.OUTPUT_SHAPE, context)
         user_out_xlsx = self.parameterAsFileOutput(parameters, self.OUTPUT_XLSX, context)
-        out_xlsx = user_out_xlsx if user_out_xlsx else (
-            os.path.join(relatorios_dir, f"Planilha_Termal_Parcelas_{img_date}.xlsx") if sl_orig else ""
-        )
+        if user_out_xlsx:
+            out_xlsx = user_out_xlsx
+        elif export_xlsx and sl_orig:
+            out_xlsx = os.path.join(relatorios_dir, f"Planilha_Termal_Parcelas_{img_date}.xlsx")
+        else:
+            out_xlsx = ""
 
         sl = prepare_metric_buffered_plots(sl_orig, tl.crs(), use_ebuf, ebuf_dist, context, feedback) if sl_orig else None
 
@@ -1188,8 +1519,10 @@ class GemapDJIThermalAlgorithm(QgsProcessingAlgorithm):
         vector_specs = []
         raster_specs = []
         bundle_gpkg = None
+        plot_summary = {}
 
         try:
+            _check_canceled(feedback)
             if sl:
                 if sl.featureCount() == 0:
                     raise QgsProcessingException("A camada de parcelas informada esta vazia.")
@@ -1213,29 +1546,15 @@ class GemapDJIThermalAlgorithm(QgsProcessingAlgorithm):
                 raise QgsProcessingException(
                     f"Banda termal {tb} inexistente no raster (total de bandas: {total_bands})."
                 )
-            b = ds.GetRasterBand(tb)
-            nd = b.GetNoDataValue()
-            dn = b.ReadAsArray().astype(np.float32)
-            if nd is not None:
-                dn = np.where(dn == nd, np.nan, dn)
-            if clipped_with_alpha and total_bands > orig_bcount:
-                ab = ds.GetRasterBand(total_bands).ReadAsArray()
-                dn = np.where(ab > 0, dn, np.nan)
-            dn = np.where(dn <= -9000, np.nan, dn)
+            alpha_idx = _detect_alpha_band_index(ds, orig_bcount, clipped_with_alpha)
+            dn = _read_band_float32_masked(ds, tb, alpha_idx=alpha_idx)
+            tc = convert_thermal_array_to_celsius(dn, conv_mode=cm, scale_factor=gn, offset_value=of)
+            del dn
+            _set_progress(feedback, 35)
 
-            if cm == 0:
-                tc = dn
-            elif cm == 1:
-                tc = (dn / 100.0) - 273.15
-            elif cm == 2:
-                tc = (dn / 10.0) - 273.15
-            else:
-                tc = (dn * gn) + of
-
-            tc = np.where((tc < -40.0) | (tc > 120.0), np.nan, tc)
             metrics = {}
-
             if calc_tc:
+                _check_canceled(feedback)
                 ttif = os.path.join(rasters_dir, f"Temp_C_{img_date}.tif")
                 tqml = os.path.splitext(ttif)[0] + ".qml"
                 save_geotiff(ttif, tc, ds, -9999.0)
@@ -1261,6 +1580,8 @@ class GemapDJIThermalAlgorithm(QgsProcessingAlgorithm):
                     context.addLayerToLoadOnCompletion(ttif, rt_details)
 
             if ccw:
+                _check_canceled(feedback)
+                _set_progress(feedback, 55)
                 vt = tc[np.isfinite(tc)]
                 if vt.size > 0:
                     tw, td = np.percentile(vt, [5, 95]) if cwm == 0 else (twm, tdm)
@@ -1291,9 +1612,12 @@ class GemapDJIThermalAlgorithm(QgsProcessingAlgorithm):
                         context.addLayerToLoadOnCompletion(cwtif, rc_details)
 
             if sl and metrics:
+                _check_canceled(feedback)
+                _set_progress(feedback, 75)
                 grid_cache = rasterize_plots_grid(sl, ds, all_touched=bool(qa_adj.get("use_all_touched")))
-                if out_xlsx:
-                    export_plot_stats(sl, None, out_xlsx, ds, metrics, adv_metrics=adv_m, precomputed_grid=grid_cache)
+                plot_summary = export_plot_stats(
+                    sl, None, out_xlsx or None, ds, metrics, adv_metrics=adv_m, precomputed_grid=grid_cache
+                ) or {}
                 bundle_gpkg = resolve_unlocked_gpkg_path(vetores_dir, f"GEMAP_{img_date}.gpkg", context.project())
                 for idx_i, (m_key, m_tup) in enumerate(metrics.items()):
                     tbl_name = f"{m_key}_{img_date}"
@@ -1332,6 +1656,30 @@ class GemapDJIThermalAlgorithm(QgsProcessingAlgorithm):
             ds = None
             cleanup_temp_workspace(tmp_ws)
 
+        json_path = os.path.join(relatorios_dir, f"Relatorio_Extracao_Termal_{img_date}.json")
+        src_paths = [src_path] + ([sl_orig.source().split("|")[0]] if sl_orig else [])
+        th_bundle = create_report_bundle(
+            scope="EXTRACAO",
+            index_name=("TempC" if calc_tc else "CWSI"),
+            date_tag=img_date,
+            results={
+                "calc_temp_c": calc_tc,
+                "calc_cwsi": ccw,
+                "n_plots": plot_summary.get("n_plots", 0),
+                "summary_headers": plot_summary.get("summary_headers", []),
+                "summary_rows": plot_summary.get("summary_rows", []),
+                "rasters": [r["path"] for r in raster_specs],
+                "gpkg_bundle": bundle_gpkg or "",
+            },
+            spatial_context=_build_spatial_context(sl_orig, tl),
+            qa_summary=qa_rep.get("metrics", {}),
+            processing_params={"conversion_mode": cm, "cwsi_mode": cwm, "export_xlsx": bool(out_xlsx)},
+            source_paths=src_paths,
+            optional_outputs={"xlsx": out_xlsx} if (sl and out_xlsx and os.path.exists(out_xlsx)) else {},
+        )
+        save_report_bundle_json(th_bundle, json_path)
+        _set_progress(feedback, 100)
+
         if group_outputs and (vector_specs or raster_specs):
             self._grouped_payload = {
                 "title": f"GEMAP SR1 — {_fmt_ddmmaa_slash(img_date)} (Termal / CWSI)",
@@ -1339,12 +1687,12 @@ class GemapDJIThermalAlgorithm(QgsProcessingAlgorithm):
                 "rasters": raster_specs,
             }
 
-        res = {self.OUTPUT_FOLDER: out_dir}
+        res = {self.OUTPUT_FOLDER: out_dir, self.OUTPUT_JSON: json_path}
         if sl and user_out_shp:
             res[self.OUTPUT_SHAPE] = user_out_shp
         elif sl and bundle_gpkg and not group_outputs:
             res[self.OUTPUT_SHAPE] = bundle_gpkg
-        if sl and out_xlsx:
+        if sl and out_xlsx and os.path.exists(out_xlsx):
             res[self.OUTPUT_XLSX] = out_xlsx
         return res
 
@@ -1403,9 +1751,11 @@ class GemapPrecomputedIndexAlgorithm(QgsProcessingAlgorithm):
     MEDIAN_KERNEL = "MEDIAN_KERNEL"
     SIEVE_PIXELS = "SIEVE_PIXELS"
     GROUP_OUTPUTS = "GROUP_OUTPUTS"
+    EXPORT_XLSX = "EXPORT_XLSX"
     OUTPUT_FOLDER = "OUTPUT_FOLDER"
     OUTPUT_SHAPE = "OUTPUT_SHAPE"
     OUTPUT_XLSX = "OUTPUT_XLSX"
+    OUTPUT_JSON = "OUTPUT_JSON"
 
     def __init__(self):
         super().__init__()
@@ -1439,13 +1789,15 @@ class GemapPrecomputedIndexAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterNumber(self.MEDIAN_KERNEL, "Janela Mediana", PARAM_NUM_INT, 3, False, 3, 15))
         self.addParameter(QgsProcessingParameterNumber(self.SIEVE_PIXELS, "Minimo de Pixels Isolados (Sieve)", PARAM_NUM_INT, 25, False, 2, 5000))
         self.addParameter(QgsProcessingParameterBoolean(self.GROUP_OUTPUTS, "Agrupar Camadas Geradas no Topo do Projeto (Subpastas + GPKG Unico)", True))
+        self.addParameter(QgsProcessingParameterBoolean(self.EXPORT_XLSX, "Exportar Planilha Excel (.xlsx) [Opcional]", False))
         self.addParameter(QgsProcessingParameterFolderDestination(self.OUTPUT_FOLDER, "Saida: Pasta de Resultados"))
         self.addParameter(QgsProcessingParameterVectorDestination(self.OUTPUT_SHAPE, "Saida: Vetor de Parcelas (.gpkg/.shp)", optional=True))
-        self.addParameter(QgsProcessingParameterFileDestination(self.OUTPUT_XLSX, "Saida: Planilha (.xlsx)", fileFilter="Planilha Excel (*.xlsx)", optional=True))
+        self.addParameter(QgsProcessingParameterFileDestination(self.OUTPUT_XLSX, "Saida: Planilha (.xlsx) [Opcional]", fileFilter="Planilha Excel (*.xlsx)", optional=True))
 
     def processAlgorithm(self, parameters, context, feedback):
         self._pending_qmls = []
         self._grouped_payload = None
+        _check_canceled(feedback)
 
         r_single = self.parameterAsRasterLayer(parameters, self.INPUT_RASTER, context)
         r_multi = self.parameterAsLayerList(parameters, self.INPUT_RASTERS_MULTI, context) or []
@@ -1478,6 +1830,7 @@ class GemapPrecomputedIndexAlgorithm(QgsProcessingAlgorithm):
         mk = self.parameterAsInt(parameters, self.MEDIAN_KERNEL, context)
         spx = self.parameterAsInt(parameters, self.SIEVE_PIXELS, context)
         group_outputs = self.parameterAsBool(parameters, self.GROUP_OUTPUTS, context)
+        export_xlsx = self.parameterAsBool(parameters, self.EXPORT_XLSX, context)
 
         raw_date_in = self.parameterAsString(parameters, self.IMG_DATE, context).strip()
         if raw_date_in:
@@ -1490,17 +1843,29 @@ class GemapPrecomputedIndexAlgorithm(QgsProcessingAlgorithm):
         rasters_dir, vetores_dir, relatorios_dir = prepare_execution_subdirs(out_dir)
         user_out_shp = self.parameterAsOutputLayer(parameters, self.OUTPUT_SHAPE, context)
         user_out_xlsx = self.parameterAsFileOutput(parameters, self.OUTPUT_XLSX, context)
-        out_xlsx = user_out_xlsx if user_out_xlsx else (
-            os.path.join(relatorios_dir, f"Planilha_Indices_Prontos_{img_date}.xlsx") if sl_orig else ""
-        )
+        if user_out_xlsx:
+            out_xlsx = user_out_xlsx
+        elif export_xlsx and sl_orig:
+            out_xlsx = os.path.join(relatorios_dir, f"Planilha_Indices_Prontos_{img_date}.xlsx")
+        else:
+            out_xlsx = ""
 
         bundle_gpkg = resolve_unlocked_gpkg_path(vetores_dir, f"GEMAP_{img_date}.gpkg", context.project()) if sl_orig else None
         vector_specs = []
         raster_specs = []
         used_metric_names = set()
         first_written = False
+        all_summary_rows = []
+        summary_hdrs = []
+        last_qa_metrics = {}
+        src_paths = []
+        written_xlsx_paths = []
 
+        total_r = max(1, len(input_rasters))
         for r_idx, rl in enumerate(input_rasters):
+            _check_canceled(feedback)
+            _set_progress(feedback, int((r_idx / float(total_r)) * 90))
+
             qa_rep = inspect_inputs(
                 raster_source=rl,
                 input_mode="precomputed_index",
@@ -1510,6 +1875,7 @@ class GemapPrecomputedIndexAlgorithm(QgsProcessingAlgorithm):
             )
             _check_preflight_or_raise(qa_rep, feedback)
             qa_adj = qa_rep.get("auto_adjustments", {})
+            last_qa_metrics = qa_rep.get("metrics", {})
 
             eff_fmode = 3 if qa_adj.get("disable_spatial_filters") else fmode
             eff_spx = 2 if qa_adj.get("disable_spatial_filters") else spx
@@ -1527,6 +1893,7 @@ class GemapPrecomputedIndexAlgorithm(QgsProcessingAlgorithm):
 
             sl = prepare_metric_buffered_plots(sl_orig, rl.crs(), use_ebuf, ebuf_dist, context, feedback) if sl_orig else None
             src_path = rl.dataProvider().dataSourceUri().split("|")[0]
+            src_paths.append(src_path)
             try:
                 orig_ds = gdal.Open(src_path)
             except Exception:
@@ -1564,15 +1931,8 @@ class GemapPrecomputedIndexAlgorithm(QgsProcessingAlgorithm):
                     raise QgsProcessingException(
                         f"Banda {b_num} inexistente em '{rl.name()}' (total de bandas: {total_bands})."
                     )
-                bnd = ds.GetRasterBand(b_num)
-                nd = bnd.GetNoDataValue()
-                arr = bnd.ReadAsArray().astype(np.float32)
-                if nd is not None:
-                    arr = np.where(arr == nd, np.nan, arr)
-                if clipped_with_alpha and total_bands > orig_bcount:
-                    ab = ds.GetRasterBand(total_bands).ReadAsArray()
-                    arr = np.where(ab > 0, arr, np.nan)
-                arr = np.where(arr <= -9000.0, np.nan, arr)
+                alpha_idx = _detect_alpha_band_index(ds, orig_bcount, clipped_with_alpha)
+                arr = _read_band_float32_masked(ds, b_num, alpha_idx=alpha_idx)
 
                 fcv = None
                 if apply_otsu:
@@ -1581,12 +1941,12 @@ class GemapPrecomputedIndexAlgorithm(QgsProcessingAlgorithm):
                     feedback.pushInfo(f"Limiar de Otsu sobre '{m_key}': {thr_o:.4f}")
                     vg = arr >= thr_o
                     fcv = np.where(vm, np.where(vg, 100.0, 0.0), np.nan)
-                    arr = np.where(vm & vg, arr, np.nan)
+                    arr = np.where(vg, arr, np.nan)
 
                 tif = os.path.join(rasters_dir, f"{m_key}_{img_date}.tif")
                 qml_file = os.path.splitext(tif)[0] + ".qml"
                 save_geotiff(tif, arr, ds, -9999.0)
-                cls_a, gm, gs, p2, p98 = classify_std_sieve(
+                cls_a, _gm, _gs, p2, p98 = classify_std_sieve(
                     arr, k_std, eff_fmode, mk, eff_spx, ds, out_tif=None, manual_bounds=manual_bounds
                 )
                 self._pending_qmls.append((tif, qml_file, p2, p98, invert_ramp))
@@ -1609,11 +1969,22 @@ class GemapPrecomputedIndexAlgorithm(QgsProcessingAlgorithm):
                 if sl and bundle_gpkg:
                     grid_cache = rasterize_plots_grid(sl, ds, all_touched=bool(qa_adj.get("use_all_touched")))
                     tbl_name = f"{m_key}_{img_date}"
-                    per_xlsx = out_xlsx if len(input_rasters) == 1 else os.path.join(relatorios_dir, f"Planilha_{m_key}_{img_date}.xlsx")
-                    export_plot_stats(
+                    if user_out_xlsx:
+                        per_xlsx = user_out_xlsx if len(input_rasters) == 1 else os.path.join(
+                            os.path.dirname(user_out_xlsx) or relatorios_dir,
+                            f"Planilha_{m_key}_{img_date}.xlsx",
+                        )
+                    elif export_xlsx:
+                        per_xlsx = out_xlsx if len(input_rasters) == 1 else os.path.join(
+                            relatorios_dir, f"Planilha_{m_key}_{img_date}.xlsx"
+                        )
+                    else:
+                        per_xlsx = ""
+
+                    ps = export_plot_stats(
                         sl,
                         bundle_gpkg,
-                        per_xlsx,
+                        per_xlsx or None,
                         ds,
                         {m_key: (arr, cls_a)},
                         fcv_arr=fcv,
@@ -1621,7 +1992,12 @@ class GemapPrecomputedIndexAlgorithm(QgsProcessingAlgorithm):
                         precomputed_grid=grid_cache,
                         layer_name=tbl_name,
                         overwrite_file=(not first_written),
-                    )
+                    ) or {}
+                    if per_xlsx and os.path.exists(per_xlsx):
+                        written_xlsx_paths.append(per_xlsx)
+                    if ps.get("summary_headers"):
+                        summary_hdrs = ps["summary_headers"]
+                    all_summary_rows.extend(ps.get("summary_rows", []))
                     first_written = True
                     v_uri = f"{bundle_gpkg}|layername={tbl_name}"
                     vector_specs.append({
@@ -1648,6 +2024,29 @@ class GemapPrecomputedIndexAlgorithm(QgsProcessingAlgorithm):
                 ds = None
                 cleanup_temp_workspace(tmp_ws)
 
+        if sl_orig:
+            src_paths.append(sl_orig.source().split("|")[0])
+        json_path = os.path.join(relatorios_dir, f"Relatorio_Extracao_IndicesProntos_{img_date}.json")
+        rd_bundle = create_report_bundle(
+            scope="EXTRACAO",
+            index_name=(next(iter(used_metric_names)) if len(used_metric_names) == 1 else "MULTI"),
+            date_tag=img_date,
+            results={
+                "metrics_processed": sorted(list(used_metric_names)),
+                "summary_headers": summary_hdrs,
+                "summary_rows": all_summary_rows,
+                "rasters": [r["path"] for r in raster_specs],
+                "gpkg_bundle": bundle_gpkg or "",
+            },
+            spatial_context=_build_spatial_context(sl_orig, input_rasters[0]),
+            qa_summary=last_qa_metrics,
+            processing_params={"apply_otsu": apply_otsu, "invert_ramp": invert_ramp, "export_xlsx": bool(written_xlsx_paths)},
+            source_paths=src_paths,
+            optional_outputs={"xlsx": written_xlsx_paths} if written_xlsx_paths else {},
+        )
+        save_report_bundle_json(rd_bundle, json_path)
+        _set_progress(feedback, 100)
+
         if group_outputs and (vector_specs or raster_specs):
             lbl_grp = next(iter(used_metric_names)) if len(used_metric_names) == 1 else "Indices Prontos"
             self._grouped_payload = {
@@ -1656,13 +2055,13 @@ class GemapPrecomputedIndexAlgorithm(QgsProcessingAlgorithm):
                 "rasters": raster_specs,
             }
 
-        res = {self.OUTPUT_FOLDER: out_dir}
+        res = {self.OUTPUT_FOLDER: out_dir, self.OUTPUT_JSON: json_path}
         if sl_orig and user_out_shp:
             res[self.OUTPUT_SHAPE] = user_out_shp
         elif sl_orig and bundle_gpkg and not group_outputs:
             res[self.OUTPUT_SHAPE] = bundle_gpkg
-        if sl_orig and out_xlsx and os.path.exists(out_xlsx):
-            res[self.OUTPUT_XLSX] = out_xlsx
+        if written_xlsx_paths:
+            res[self.OUTPUT_XLSX] = written_xlsx_paths[0]
         return res
 
     def postProcessAlgorithm(self, context, feedback):
@@ -1705,12 +2104,19 @@ class GemapStatisticalAnalysisAlgorithm(QgsProcessingAlgorithm):
     BLOCK_FIELD = "BLOCK_FIELD"
     ROW_FIELD = "ROW_FIELD"
     COL_FIELD = "COL_FIELD"
+    FACTOR_A_FIELD = "FACTOR_A_FIELD"
+    FACTOR_B_FIELD = "FACTOR_B_FIELD"
+    ALPHA_LEVEL = "ALPHA_LEVEL"
     RESPONSE_FIELDS = "RESPONSE_FIELDS"
     SHOW_INTERACTIVE_REPORT = "SHOW_INTERACTIVE_REPORT"
     GENERATE_CHARTS = "GENERATE_CHARTS"
+    AUTO_EXPORT_PDF = "AUTO_EXPORT_PDF"
+    EXPORT_XLSX = "EXPORT_XLSX"
     EXPORT_R_SCRIPT = "EXPORT_R_SCRIPT"
     OUTPUT_FOLDER = "OUTPUT_FOLDER"
     OUTPUT_XLSX = "OUTPUT_XLSX"
+    OUTPUT_JSON = "OUTPUT_JSON"
+    OUTPUT_PDF = "OUTPUT_PDF"
 
     def __init__(self):
         super().__init__()
@@ -1718,54 +2124,139 @@ class GemapStatisticalAnalysisAlgorithm(QgsProcessingAlgorithm):
         self._last_charts = []
         self._last_out_dir = ""
         self._last_out_xlsx = ""
+        self._last_json_path = ""
+        self._last_bundle = None
+        self._last_vector_layer = None
+        self._last_raster_layer = None
+        self._last_vector_id = None
+        self._last_raster_id = None
+        self._last_return_dict = {}
         self._show_report = True
+        self._auto_export_pdf = False
+        self._deferred_xlsx_payload = None
+        self._deferred_r_payload = None
 
     def initAlgorithm(self, config=None):
         self.addParameter(QgsProcessingParameterVectorLayer(self.INPUT_LAYER, "1. Camada de Parcelas com Estatisticas", [PROC_SOURCE_ANY_VECTOR]))
         self.addParameter(QgsProcessingParameterString(self.IMG_DATE, "Data da Imagem (DDMMAA)", "", optional=True))
-        self.addParameter(QgsProcessingParameterEnum(self.DESIGN_TYPE, "2. Delineamento Experimental", ["DIC (Python Nativo)", "DBC (Python Nativo)", "Outros Delineamentos (Exportar para R)"], defaultValue=1))
-        self.addParameter(QgsProcessingParameterField(self.TREAT_FIELD, "3. Coluna de Tratamento", defaultValue="Tratamento", parentLayerParameterName=self.INPUT_LAYER))
-        self.addParameter(QgsProcessingParameterField(self.BLOCK_FIELD, "4. Coluna de Bloco", defaultValue="Bloco", parentLayerParameterName=self.INPUT_LAYER, optional=True))
-        self.addParameter(QgsProcessingParameterField(self.ROW_FIELD, "Coluna de Linha", defaultValue="Linha", parentLayerParameterName=self.INPUT_LAYER, optional=True))
-        self.addParameter(QgsProcessingParameterField(self.COL_FIELD, "Coluna de Coluna", defaultValue="Coluna", parentLayerParameterName=self.INPUT_LAYER, optional=True))
+        self.addParameter(QgsProcessingParameterEnum(self.DESIGN_TYPE, "2. Delineamento Experimental", EXPERIMENTAL_DESIGNS_LIST, defaultValue=1))
+        self.addParameter(QgsProcessingParameterField(self.TREAT_FIELD, "3. Coluna de Tratamento (DIC / DBC / DQL)", defaultValue="Tratamento", parentLayerParameterName=self.INPUT_LAYER, optional=True))
+        self.addParameter(QgsProcessingParameterField(self.BLOCK_FIELD, "4. Coluna de Bloco / Repeticao (DBC / Fatorial DBC / Split-Plot)", defaultValue="Bloco", parentLayerParameterName=self.INPUT_LAYER, optional=True))
+        self.addParameter(QgsProcessingParameterField(self.ROW_FIELD, "Coluna de Linha (DQL)", defaultValue="Linha", parentLayerParameterName=self.INPUT_LAYER, optional=True))
+        self.addParameter(QgsProcessingParameterField(self.COL_FIELD, "Coluna de Coluna (DQL)", defaultValue="Coluna", parentLayerParameterName=self.INPUT_LAYER, optional=True))
+        self.addParameter(QgsProcessingParameterField(self.FACTOR_A_FIELD, "Coluna Fator A / Parcela Principal (Fatorial / Split-Plot)", defaultValue="Fator_A", parentLayerParameterName=self.INPUT_LAYER, optional=True))
+        self.addParameter(QgsProcessingParameterField(self.FACTOR_B_FIELD, "Coluna Fator B / Subparcela (Fatorial / Split-Plot)", defaultValue="Fator_B", parentLayerParameterName=self.INPUT_LAYER, optional=True))
+        self.addParameter(QgsProcessingParameterEnum(self.ALPHA_LEVEL, "Nivel de Significancia (α)", ["5% (α = 0,05)", "1% (α = 0,01)"], defaultValue=0))
         self.addParameter(QgsProcessingParameterString(self.RESPONSE_FIELDS, "5. Variaveis Resposta (Vazio = Automatico)", "", optional=True))
         self.addParameter(QgsProcessingParameterBoolean(self.SHOW_INTERACTIVE_REPORT, "6. Abrir Painel de Relatorio Interativo na Tela", True))
         self.addParameter(QgsProcessingParameterBoolean(self.GENERATE_CHARTS, "7. Gerar Graficos 300 DPI", True))
-        self.addParameter(QgsProcessingParameterBoolean(self.EXPORT_R_SCRIPT, "8. Gerar .CSV e Script .R (ExpDes.pt)", True))
-        self.addParameter(QgsProcessingParameterFolderDestination(self.OUTPUT_FOLDER, "Saida: Pasta de Graficos e Script R"))
-        self.addParameter(QgsProcessingParameterFileDestination(self.OUTPUT_XLSX, "Saida: Planilha Estatistica (.xlsx)", fileFilter="Planilha Excel (*.xlsx)", optional=True))
+        self.addParameter(QgsProcessingParameterBoolean(self.AUTO_EXPORT_PDF, "8. Gerar PDF Cartografico (300 DPI) Automaticamente", False))
+        self.addParameter(QgsProcessingParameterBoolean(self.EXPORT_XLSX, "Exportar Planilha Excel (.xlsx) [Opcional]", False))
+        self.addParameter(QgsProcessingParameterBoolean(self.EXPORT_R_SCRIPT, "Exportar .CSV e Script .R (ExpDes.pt) [Opcional]", False))
+        self.addParameter(QgsProcessingParameterFolderDestination(self.OUTPUT_FOLDER, "Saida: Pasta de Relatorios (JSON / PDF / Graficos)"))
+        self.addParameter(QgsProcessingParameterFileDestination(self.OUTPUT_XLSX, "Saida: Planilha Estatistica (.xlsx) [Opcional]", fileFilter="Planilha Excel (*.xlsx)", optional=True))
+
+    def prepareAlgorithm(self, parameters, context, feedback):
+        proj = context.project() if context is not None else QgsProject.instance()
+        vl = self.parameterAsVectorLayer(parameters, self.INPUT_LAYER, context)
+        self._last_vector_layer = vl
+        self._last_vector_id = vl.id() if (vl is not None and vl.isValid()) else None
+        raw_dt_param = self.parameterAsString(parameters, self.IMG_DATE, context).strip()
+        p_idx, p_dt = parse_layer_index_and_date(vl.name() if vl else "", raw_dt_param)
+        rl = _find_matching_raster_in_project(proj, vl=vl, parsed_idx=p_idx, img_date=p_dt)
+        self._last_raster_layer = rl
+        self._last_raster_id = rl.id() if (rl is not None and rl.isValid()) else None
+        return True
+
+    @staticmethod
+    def _write_r_bundle(payload):
+        csv_path = payload["csv_path"]
+        r_script_path = payload["r_script_path"]
+        csv_cols = write_safe_r_csv(csv_path, payload["all_fields"], payload["raw_rows"], exclude_cols=("Rotulo",))
+        r_cmd_lines = [
+            f"# GEMAP SR1 v{PLUGIN_VERSION} - Script R / ExpDes.pt",
+            f'setwd("{r_escape_string(payload["rel_dir"])}")',
+            f'dados <- read.csv("{r_escape_string(payload["csv_name"])}", sep=";", dec=".", stringsAsFactors=TRUE, check.names=FALSE)',
+            'if (!require("ExpDes.pt")) install.packages("ExpDes.pt")',
+            "library(ExpDes.pt)",
+        ]
+        r_cmd_lines.extend(
+            build_expdes_r_commands(
+                payload["d_type"],
+                payload["target_vars"],
+                csv_cols,
+                f_treat=payload["f_treat"],
+                f_block=payload["f_block"],
+                f_row=payload["f_row"],
+                f_col=payload["f_col"],
+                f_a=payload["f_a"],
+                f_b=payload["f_b"],
+                alpha=payload["alpha"],
+                r_quote_fn=r_quote_col,
+            )
+        )
+        with open(r_script_path, "w", encoding="utf-8") as fr:
+            fr.write("\n".join(r_cmd_lines) + "\n")
+        return r_script_path
 
     def processAlgorithm(self, parameters, context, feedback):
+        _check_canceled(feedback)
+        _set_progress(feedback, 5)
+
         vl = self.parameterAsVectorLayer(parameters, self.INPUT_LAYER, context)
         if not vl or not vl.isValid():
             raise QgsProcessingException("Selecione uma camada valida.")
+        if self._last_vector_layer is None:
+            self._last_vector_layer = vl
+            self._last_vector_id = vl.id()
 
         d_type = self.parameterAsEnum(parameters, self.DESIGN_TYPE, context)
-        f_treat = self.parameterAsString(parameters, self.TREAT_FIELD, context)
-        f_block = self.parameterAsString(parameters, self.BLOCK_FIELD, context)
+        f_treat = self.parameterAsString(parameters, self.TREAT_FIELD, context).strip() or "Tratamento"
+        f_block = self.parameterAsString(parameters, self.BLOCK_FIELD, context).strip() or "Bloco"
+        f_row = self.parameterAsString(parameters, self.ROW_FIELD, context).strip() or "Linha"
+        f_col = self.parameterAsString(parameters, self.COL_FIELD, context).strip() or "Coluna"
+        f_a = self.parameterAsString(parameters, self.FACTOR_A_FIELD, context).strip() or "Fator_A"
+        f_b = self.parameterAsString(parameters, self.FACTOR_B_FIELD, context).strip() or "Fator_B"
+        alpha_idx = self.parameterAsEnum(parameters, self.ALPHA_LEVEL, context)
+        alpha_val = 0.01 if alpha_idx == 1 else 0.05
+
         resp_str = self.parameterAsString(parameters, self.RESPONSE_FIELDS, context)
         self._show_report = self.parameterAsBool(parameters, self.SHOW_INTERACTIVE_REPORT, context)
         gen_charts = self.parameterAsBool(parameters, self.GENERATE_CHARTS, context)
+        self._auto_export_pdf = self.parameterAsBool(parameters, self.AUTO_EXPORT_PDF, context)
+        export_xlsx = self.parameterAsBool(parameters, self.EXPORT_XLSX, context)
         exp_r = self.parameterAsBool(parameters, self.EXPORT_R_SCRIPT, context)
+
         raw_dt_param = self.parameterAsString(parameters, self.IMG_DATE, context).strip()
         parsed_idx, parsed_dt = parse_layer_index_and_date(vl.name(), raw_dt_param)
         img_date = normalize_img_date_ddmmaa(raw_dt_param) if raw_dt_param else parsed_dt
         out_dir = self.parameterAsString(parameters, self.OUTPUT_FOLDER, context)
         rel_dir = prepare_reports_dir(out_dir)
-        out_xlsx = self.parameterAsFileOutput(parameters, self.OUTPUT_XLSX, context)
-        if not out_xlsx:
-            out_xlsx = os.path.join(rel_dir, f"Relatorio_Estatistico_{parsed_idx}_{img_date}.xlsx")
+
+        user_out_xlsx = self.parameterAsFileOutput(parameters, self.OUTPUT_XLSX, context)
+        default_xlsx_path = os.path.join(rel_dir, f"Relatorio_Estatistico_{parsed_idx}_{img_date}.xlsx")
+        if user_out_xlsx:
+            out_xlsx = user_out_xlsx
+            should_write_xlsx = True
+        elif export_xlsx:
+            out_xlsx = default_xlsx_path
+            should_write_xlsx = True
+        else:
+            out_xlsx = ""
+            should_write_xlsx = False
 
         all_fields = [fld.name() for fld in vl.fields()]
+        structural_exclude = set(STRUCTURAL_NON_RESPONSE_FIELDS) | {
+            f_treat, f_block, f_row, f_col, f_a, f_b,
+        }
         num_fields = [
             fld.name()
             for fld in vl.fields()
-            if fld.isNumeric()
-            and fld.name() not in ("Plot_ID", "Linha", "Coluna", "Class_ID", "fid", "Label_X", "Label_Y")
+            if fld.isNumeric() and fld.name() not in structural_exclude
         ]
 
         if resp_str.strip():
-            target_vars = [s.strip() for s in resp_str.split(",") if s.strip() in num_fields]
+            target_vars = [s.strip() for s in resp_str.split(",") if s.strip() in [f.name() for f in vl.fields() if f.isNumeric()]]
         else:
             target_vars = [
                 fn
@@ -1788,170 +2279,246 @@ class GemapStatisticalAnalysisAlgorithm(QgsProcessingAlgorithm):
             records.append(rec)
             raw_rows.append([ft[fn] for fn in all_fields])
 
-        csv_name = f"Dados_R_ExpDes_{img_date}.csv"
+        csv_name = f"Dados_R_ExpDes_{parsed_idx}_{img_date}.csv"
         csv_path = os.path.join(rel_dir, csv_name)
-        r_script_path = os.path.join(rel_dir, f"Analise_R_ExpDes_{img_date}.R")
-        if exp_r or d_type == 2:
-            csv_cols = write_safe_r_csv(csv_path, all_fields, raw_rows, exclude_cols=("Rotulo",))
-            r_cmd_lines = [
-                "# GEMAP SR1 v0.24.0 - Script R / ExpDes.pt",
-                f'setwd("{r_escape_string(rel_dir)}")',
-                f'dados <- read.csv("{r_escape_string(csv_name)}", sep=";", dec=".", stringsAsFactors=TRUE, check.names=FALSE)',
-                'if (!require("ExpDes.pt")) install.packages("ExpDes.pt")',
-                "library(ExpDes.pt)",
-            ]
-            qt_col = r_quote_col(f_treat)
-            for tv in target_vars:
-                if tv not in csv_cols:
-                    continue
-                qv_col = r_quote_col(tv)
-                if d_type == 0:
-                    r_cmd_lines.append(f'dic(dados${qt_col}, dados${qv_col}, quali=TRUE, mcomp="tukey")')
-                else:
-                    blk_raw = f_block if (f_block and f_block in csv_cols) else "Linha"
-                    qb_col = r_quote_col(blk_raw)
-                    r_cmd_lines.append(f'dbc(dados${qt_col}, dados${qb_col}, dados${qv_col}, quali=TRUE, mcomp="tukey")')
-            with open(r_script_path, "w", encoding="utf-8") as fr:
-                fr.write("\n".join(r_cmd_lines) + "\n")
+        r_script_path = os.path.join(rel_dir, f"Analise_R_ExpDes_{parsed_idx}_{img_date}.R")
+        self._deferred_r_payload = {
+            "csv_name": csv_name,
+            "csv_path": csv_path,
+            "r_script_path": r_script_path,
+            "rel_dir": rel_dir,
+            "all_fields": all_fields,
+            "raw_rows": raw_rows,
+            "d_type": d_type,
+            "target_vars": target_vars,
+            "f_treat": f_treat,
+            "f_block": f_block,
+            "f_row": f_row,
+            "f_col": f_col,
+            "f_a": f_a,
+            "f_b": f_b,
+            "alpha": alpha_val,
+        }
+        written_r_path = ""
+        if exp_r or d_type == 7:
+            written_r_path = self._write_r_bundle(self._deferred_r_payload)
 
         anova_headers = [
             "Variavel", "Delineamento", "Fonte_Variacao", "GL", "SQ", "QM",
-            "F_Calc", "p_valor", "Significancia_5pct", "Media_Geral",
-            "CV_Experimental_Pct", "DMS_Tukey_5pct", "Shapiro_W", "Shapiro_p",
+            "F_Calc", "p_valor", "Significancia", "Media_Geral",
+            "CV_Pct", "DMS_Tukey", "Shapiro_p", "Bartlett_p", "Levene_p",
         ]
         anova_rows = []
         tukey_headers = [
-            "Variavel", "Ordem_Rank", "Tratamento", "N_Rep",
-            "Media", "Desvio_Padrao", "Grupo_Tukey_5pct", "Media_Com_Letra",
+            "Variavel", "Delineamento", "Ordem_Ref", "Tratamento_Nivel", "N_Rep",
+            "Media", "Desvio_Padrao", "Grupo_Tukey", "Media_Com_Letra",
         ]
         tukey_rows = []
         results_obj = []
+        chart_items = []
 
-        if d_type in (0, 1):
-            for tv in target_vars:
-                res_st = run_anova_and_tukey(records, tv, f_treat, f_block, d_type)
+        if d_type in (0, 1, 2, 3, 4, 5, 6):
+            total_v = max(1, len(target_vars))
+            for v_i, tv in enumerate(target_vars):
+                _check_canceled(feedback)
+                _set_progress(feedback, 15 + int((v_i / float(total_v)) * 65))
+                if d_type in (0, 1):
+                    res_st = run_anova_and_tukey(records, tv, f_treat, f_block, d_type, alpha=alpha_val)
+                elif d_type == 2:
+                    res_st = run_latin_square_anova(records, tv, f_treat, row_col=f_row, col_col=f_col, alpha=alpha_val)
+                elif d_type in (3, 4):
+                    res_st = run_factorial2_anova(
+                        records, tv, f_a, f_b,
+                        block_col=(f_block if d_type == 4 else None),
+                        design_mode=(1 if d_type == 4 else 0),
+                        alpha=alpha_val,
+                    )
+                else:
+                    res_st = run_splitplot_anova(
+                        records, tv, f_a, f_b,
+                        block_col=f_block,
+                        design_mode=(1 if d_type == 6 else 0),
+                        alpha=alpha_val,
+                    )
                 if not res_st:
                     continue
                 results_obj.append(res_st)
-                p_v = res_st["p_treat"]
-                sig_t = "** (p < 0.01)" if p_v < 0.01 else ("* (p < 0.05)" if p_v < 0.05 else "ns")
-                anova_rows.append([
-                    tv, res_st["design"], "Tratamentos", res_st["df_treat"],
-                    round(res_st["ss_treat"], 5), round(res_st["ms_treat"], 5),
-                    round(res_st["f_treat"], 4), round(p_v, 5), sig_t,
-                    round(res_st["grand_mean"], 4), round(res_st["cv_pct"], 2),
-                    round(res_st["hsd_5pct"], 4), round(res_st["shapiro_w"], 4),
-                    round(res_st["shapiro_p"], 4),
-                ])
-                if res_st["df_block"] > 0:
-                    sig_b = "*" if res_st["p_block"] < 0.05 else "ns"
+
+                des_lbl = res_st["design"]
+                for r_a_idx, row_a in enumerate(res_st.get("anova_table") or []):
+                    is_first = (r_a_idx == 0)
                     anova_rows.append([
-                        tv, res_st["design"], "Blocos", res_st["df_block"],
-                        round(res_st["ss_block"], 5), round(res_st["ms_block"], 5),
-                        round(res_st["f_block"], 4), round(res_st["p_block"], 5),
-                        sig_b, None, None, None, None, None,
-                    ])
-                anova_rows.append([
-                    tv, res_st["design"], "Residuo (Erro)", res_st["df_err"],
-                    round(res_st["ss_err"], 5), round(res_st["ms_err"], 5),
-                    None, None, None, None, None, None, None, None,
-                ])
-                anova_rows.append([
-                    tv, res_st["design"], "Total", res_st["df_total"],
-                    round(res_st["ss_total"], 5), None, None, None, None,
-                    None, None, None, None, None,
-                ])
-
-                for r_idx, t_name in enumerate(res_st["sorted_treats"], 1):
-                    m_val = res_st["means"][t_name]
-                    sd_val = res_st["sds"][t_name]
-                    n_val = res_st["ns"][t_name]
-                    let = res_st["letters"][t_name]
-                    tukey_rows.append([
-                        tv, r_idx, t_name, n_val, round(m_val, 4),
-                        round(sd_val, 4), let, f"{m_val:.4f} {let}",
+                        tv,
+                        des_lbl,
+                        row_a.get("source", ""),
+                        row_a.get("df"),
+                        round(row_a["ss"], 5) if row_a.get("ss") is not None else None,
+                        round(row_a["ms"], 5) if row_a.get("ms") is not None else None,
+                        round(row_a["f"], 4) if row_a.get("f") is not None else None,
+                        round(row_a["p"], 5) if row_a.get("p") is not None else None,
+                        row_a.get("sig", ""),
+                        round(res_st["grand_mean"], 4) if is_first else None,
+                        round(res_st["cv_pct"], 2) if is_first else None,
+                        round(res_st.get("hsd_alpha", res_st.get("hsd_5pct", 0.0)), 4) if is_first else None,
+                        round(res_st.get("shapiro_p", 1.0), 4) if is_first else None,
+                        round(res_st.get("bartlett_p", 1.0), 4) if is_first else None,
+                        round(res_st.get("levene_p", 1.0), 4) if is_first else None,
                     ])
 
-        chart_paths = []
-        if gen_charts and HAS_MPL and results_obj:
-            for res_st in results_obj:
-                tv = res_st["variable"]
-                safe_tv = sanitize_filename_token(tv, "var")
-                t_ord = res_st["sorted_treats"]
-                m_ord = [res_st["means"][t] for t in t_ord]
-                sd_ord = [res_st["sds"][t] for t in t_ord]
-                let_ord = [res_st["letters"][t] for t in t_ord]
+                if d_type in (3, 4, 5, 6) and res_st.get("interaction_significant") and res_st.get("cell_means"):
+                    for c_key, c_obj in res_st["cell_means"].items():
+                        let_c = f"{c_obj.get('letter_col', '')}{c_obj.get('letter_row', '')}"
+                        tukey_rows.append([
+                            tv, des_lbl, "Interacao", c_key, c_obj["n"],
+                            round(c_obj["mean"], 4), round(c_obj["sd"], 4), let_c,
+                            f"{c_obj['mean']:.4f} {let_c}".strip(),
+                        ])
+                elif d_type in (3, 4, 5, 6):
+                    for m_key, m_lbl in [("marginal_a", f_a), ("marginal_b", f_b)]:
+                        marg = res_st.get(m_key) or {}
+                        for rk_i, lv in enumerate(marg.get("sorted_levels", []), 1):
+                            mv = marg["means"][lv]
+                            sv = marg["sds"][lv]
+                            nv = marg["ns"][lv]
+                            lt = marg["letters"][lv]
+                            tukey_rows.append([
+                                tv, des_lbl, f"{m_lbl} #{rk_i}", lv, nv,
+                                round(mv, 4), round(sv, 4), lt, f"{mv:.4f} {lt}",
+                            ])
+                else:
+                    for r_idx, t_name in enumerate(res_st["sorted_treats"], 1):
+                        m_val = res_st["means"][t_name]
+                        sd_val = res_st["sds"][t_name]
+                        n_val = res_st["ns"][t_name]
+                        let = res_st["letters"][t_name]
+                        tukey_rows.append([
+                            tv, des_lbl, f"#{r_idx}", t_name, n_val, round(m_val, 4),
+                            round(sd_val, 4), let, f"{m_val:.4f} {let}",
+                        ])
 
-                fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.8))
-                fig.suptitle(
-                    f"GEMAP / Agronomia Unioeste — ({res_st['design']}): {tv}\n"
-                    f"F = {res_st['f_treat']:.2f} (p = {res_st['p_treat']:.4f}) | "
-                    f"CV = {res_st['cv_pct']:.2f}% | DMS Tukey = {res_st['hsd_5pct']:.4f}",
-                    fontsize=10.5, fontweight="bold", color="#373A68",
-                )
-                x_pos = np.arange(len(t_ord))
-                bars = ax1.bar(x_pos, m_ord, yerr=sd_ord, capsize=4, color="#373A68", alpha=0.9)
-                ax1.set_xticks(x_pos)
-                ax1.set_xticklabels(t_ord, rotation=25, fontweight="bold")
-                ax1.set_ylabel(tv, fontweight="bold")
-                ax1.set_title("Medias + Tukey (5%)", fontsize=9.5, fontweight="bold")
-                ax1.grid(axis="y", linestyle="--", alpha=0.4)
-
-                y_max = max([m + s for m, s in zip(m_ord, sd_ord)] + [1e-4])
-                y_min = min([m - s for m, s in zip(m_ord, sd_ord)] + [0.0])
-                span = max(abs(y_max - y_min), abs(y_max) * 0.2, 1e-3)
-                ax1.set_ylim(min(0.0, y_min - 0.08 * span), y_max + 0.24 * span)
-
-                for bar_item, m_v, s_v, l_txt in zip(bars, m_ord, sd_ord, let_ord):
-                    ax1.text(
-                        bar_item.get_x() + bar_item.get_width() / 2.0,
-                        m_v + s_v + 0.03 * span,
-                        f"{m_v:.3f}\n({l_txt})",
-                        ha="center", va="bottom", fontsize=8.2, fontweight="bold",
-                    )
-
-                box_data = [res_st["groups"][t] for t in t_ord]
-                try:
-                    bp = ax2.boxplot(box_data, tick_labels=t_ord, patch_artist=True)
-                except TypeError:
-                    bp = ax2.boxplot(box_data, labels=t_ord, patch_artist=True)
-                for patch in bp["boxes"]:
-                    patch.set_facecolor("#A6D96A")
-                    patch.set_edgecolor("#157006")
-                ax2.set_xticklabels(t_ord, rotation=25, fontweight="bold")
-                ax2.set_title("Boxplot por Tratamento", fontsize=9.5, fontweight="bold")
-                ax2.grid(axis="y", linestyle="--", alpha=0.4)
-
-                plt.tight_layout()
-                c_path = os.path.join(rel_dir, f"Grafico_Tukey_Boxplot_{safe_tv}_{img_date}.png")
-                fig.savefig(c_path, dpi=300)
-                plt.close(fig)
-                chart_paths.append(c_path)
+                if gen_charts and HAS_MPL_ENGINE:
+                    safe_tv = sanitize_filename_token(tv, "var")
+                    c_path = os.path.join(rel_dir, f"Grafico_{des_lbl}_{safe_tv}_{img_date}.png")
+                    if d_type in (3, 4, 5, 6):
+                        saved_c = render_factorial_or_splitplot_chart(res_st, c_path, img_date=img_date)
+                    else:
+                        saved_c = render_unifactor_chart(res_st, c_path, img_date=img_date)
+                    if saved_c:
+                        chart_items.append({"path": saved_c, "variable": tv, "field_label": "", "mode": des_lbl})
 
         sheets_out = [("Dados_Parcelas", all_fields, raw_rows)]
         if anova_rows:
             sheets_out.append(("ANOVA_Quadros", anova_headers, anova_rows))
         if tukey_rows:
             sheets_out.append(("Tukey_Medias", tukey_headers, tukey_rows))
+        self._deferred_xlsx_payload = {"path": (out_xlsx or default_xlsx_path), "sheets": sheets_out}
 
-        write_multi_sheet_xlsx(out_xlsx, sheets_out)
+        if should_write_xlsx and out_xlsx:
+            write_multi_sheet_xlsx(out_xlsx, sheets_out)
+
+        stem = build_clean_report_stem("Relatorio_Experimental", vl.name(), img_date)
+        json_path = os.path.join(rel_dir, f"{stem}.json")
+        opt_out = {}
+        if should_write_xlsx and out_xlsx and os.path.exists(out_xlsx):
+            opt_out["xlsx"] = out_xlsx
+        if written_r_path and os.path.exists(written_r_path):
+            opt_out["r_script"] = written_r_path
+            opt_out["r_csv"] = csv_path
+
+        bundle = create_report_bundle(
+            scope="EXPERIMENTAL",
+            index_name=parsed_idx,
+            date_tag=img_date,
+            results=results_obj,
+            chart_items=chart_items,
+            spatial_context=_build_spatial_context(vl, self._last_raster_layer),
+            processing_params={
+                "design_code": d_type,
+                "design_label": EXPERIMENTAL_DESIGNS_LIST[d_type] if 0 <= d_type < len(EXPERIMENTAL_DESIGNS_LIST) else str(d_type),
+                "alpha": alpha_val,
+                "treat_field": f_treat,
+                "block_field": f_block,
+                "row_field": f_row,
+                "col_field": f_col,
+                "factor_a_field": f_a,
+                "factor_b_field": f_b,
+                "variables": target_vars,
+            },
+            source_paths=[vl.source().split("|")[0]],
+            optional_outputs=opt_out,
+        )
+        save_report_bundle_json(bundle, json_path)
+
         self._last_results = results_obj
-        self._last_charts = chart_paths
+        self._last_charts = chart_items
         self._last_out_dir = rel_dir
-        self._last_out_xlsx = out_xlsx
+        self._last_out_xlsx = out_xlsx if (should_write_xlsx and out_xlsx) else ""
+        self._last_json_path = json_path
+        self._last_bundle = bundle
+        _set_progress(feedback, 100)
 
-        return {self.OUTPUT_FOLDER: rel_dir, self.OUTPUT_XLSX: out_xlsx}
+        ret = {self.OUTPUT_FOLDER: rel_dir, self.OUTPUT_JSON: json_path}
+        if self._last_out_xlsx:
+            ret[self.OUTPUT_XLSX] = self._last_out_xlsx
+        self._last_return_dict = dict(ret)
+        return ret
 
     def postProcessAlgorithm(self, context, feedback):
+        proj = context.project() if context is not None else QgsProject.instance()
+        v_lyr = proj.mapLayer(self._last_vector_id) if (proj and self._last_vector_id) else self._last_vector_layer
+        r_lyr = proj.mapLayer(self._last_raster_id) if (proj and self._last_raster_id) else self._last_raster_layer
+        plugin_dir = os.path.dirname(os.path.dirname(__file__))
+
+        pdf_out = ""
+        if self._auto_export_pdf and self._last_bundle and self._last_json_path:
+            try:
+                pdf_target = os.path.splitext(self._last_json_path)[0] + ".pdf"
+                export_bundle_to_cartographic_pdf(
+                    self._last_bundle,
+                    pdf_target,
+                    project=proj,
+                    vector_layer=v_lyr,
+                    raster_layer=r_lyr,
+                    include_charts=True,
+                    plugin_dir=plugin_dir,
+                    dpi=300,
+                )
+                pdf_out = pdf_target
+                self._last_return_dict[self.OUTPUT_PDF] = pdf_out
+            except Exception as e_pdf:
+                feedback.pushWarning(f"Erro ao gerar PDF Cartografico automatico: {e_pdf}")
+
         if self._show_report and self._last_results:
             try:
                 from ..gui.report_dialog import RelatorioEstatisticoDialog
+
+                xlsx_payload = self._deferred_xlsx_payload
+                r_payload = self._deferred_r_payload
+
+                def _on_export_xlsx():
+                    if not xlsx_payload:
+                        return ""
+                    write_multi_sheet_xlsx(xlsx_payload["path"], xlsx_payload["sheets"])
+                    return xlsx_payload["path"]
+
+                def _on_export_r():
+                    if not r_payload:
+                        return ""
+                    return self._write_r_bundle(r_payload)
+
                 dlg = RelatorioEstatisticoDialog(
                     self._last_results,
                     self._last_charts,
                     self._last_out_dir,
                     self._last_out_xlsx,
-                    os.path.dirname(os.path.dirname(__file__)),
+                    plugin_dir,
+                    report_bundle=self._last_bundle,
+                    json_path=self._last_json_path,
+                    vector_layer=v_lyr,
+                    raster_layer=r_lyr,
+                    iface=_get_qgis_iface(),
+                    on_export_xlsx=_on_export_xlsx,
+                    on_export_r=_on_export_r,
                 )
                 _ACTIVE_REPORT_DIALOGS.append(dlg)
                 dlg.finished.connect(
@@ -1964,13 +2531,16 @@ class GemapStatisticalAnalysisAlgorithm(QgsProcessingAlgorithm):
                 dlg.activateWindow()
             except Exception as e_ui:
                 feedback.pushWarning(f"Erro ao abrir relatorio interativo: {e_ui}")
+
+        if pdf_out:
+            return dict(self._last_return_dict)
         return super().postProcessAlgorithm(context, feedback)
 
     def name(self):
         return "stats_graphics_pipeline"
 
     def displayName(self):
-        return "03B. Estatistica Experimental (DIC / DBC) e Relatorio"
+        return "03B. Estatistica Experimental (DIC / DBC / DQL / Fatorial / Split-Plot)"
 
     def group(self):
         return "GEMAP SR1 - Fenotipagem e Estatistica"
@@ -1993,9 +2563,13 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
     STD_MULTIPLIER = "STD_MULTIPLIER"
     SHOW_INTERACTIVE_REPORT = "SHOW_INTERACTIVE_REPORT"
     GENERATE_CHARTS = "GENERATE_CHARTS"
+    AUTO_EXPORT_PDF = "AUTO_EXPORT_PDF"
+    EXPORT_XLSX = "EXPORT_XLSX"
     EXPORT_R_SCRIPT = "EXPORT_R_SCRIPT"
     OUTPUT_FOLDER = "OUTPUT_FOLDER"
     OUTPUT_XLSX = "OUTPUT_XLSX"
+    OUTPUT_JSON = "OUTPUT_JSON"
+    OUTPUT_PDF = "OUTPUT_PDF"
 
     def __init__(self):
         super().__init__()
@@ -2004,7 +2578,17 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
         self._last_charts = []
         self._last_out_dir = ""
         self._last_out_xlsx = ""
+        self._last_json_path = ""
+        self._last_bundle = None
+        self._last_vector_layer = None
+        self._last_raster_layer = None
+        self._last_vector_id = None
+        self._last_raster_id = None
+        self._last_return_dict = {}
         self._show_report = True
+        self._auto_export_pdf = False
+        self._deferred_xlsx_payload = None
+        self._deferred_r_payload = None
 
     def initAlgorithm(self, config=None):
         self.addParameter(
@@ -2036,8 +2620,8 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterField(
                 self.FIELD_ID_COL,
-                "3. Coluna Identificadora do Talhão (ID / Nome / Plot_ID)",
-                defaultValue="Plot_ID",
+                "3. Coluna Identificadora do Talhão (Vazio = Auto: Talhao / Plot_ID)",
+                defaultValue="",
                 parentLayerParameterName=self.INPUT_LAYER,
                 optional=True,
             )
@@ -2077,9 +2661,23 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
         )
         self.addParameter(
             QgsProcessingParameterBoolean(
+                self.AUTO_EXPORT_PDF,
+                "7. Gerar PDF Cartográfico (300 DPI) Automaticamente",
+                False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.EXPORT_XLSX,
+                "Exportar Planilha Excel (.xlsx) [Opcional]",
+                False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
                 self.EXPORT_R_SCRIPT,
-                "7. Gerar .CSV e Script .R",
-                True,
+                "Exportar .CSV e Script .R [Opcional]",
+                False,
             )
         )
         self.addParameter(
@@ -2091,24 +2689,75 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterFileDestination(
                 self.OUTPUT_XLSX,
-                "Saída: Planilha de Talhões (.xlsx)",
+                "Saída: Planilha de Talhões (.xlsx) [Opcional]",
                 fileFilter="Planilha Excel (*.xlsx)",
                 optional=True,
             )
         )
 
-    def _resolve_id_column(self, requested_col, all_fields):
-        if requested_col and requested_col in all_fields:
-            return requested_col
-        for cand in ("Plot_ID", "Talhao", "TALHAO", "Codigo", "ID", "id", "fid"):
+    def prepareAlgorithm(self, parameters, context, feedback):
+        proj = context.project() if context is not None else QgsProject.instance()
+        vl = self.parameterAsVectorLayer(parameters, self.INPUT_LAYER, context)
+        self._last_vector_layer = vl
+        self._last_vector_id = vl.id() if (vl is not None and vl.isValid()) else None
+        raw_dt_param = self.parameterAsString(parameters, self.IMG_DATE, context).strip()
+        p_idx, p_dt = parse_layer_index_and_date(vl.name() if vl else "", raw_dt_param)
+        rl = _find_matching_raster_in_project(proj, vl=vl, parsed_idx=p_idx, img_date=p_dt)
+        self._last_raster_layer = rl
+        self._last_raster_id = rl.id() if (rl is not None and rl.isValid()) else None
+        return True
+
+    def _resolve_id_column(self, requested_col, all_fields, vlayer=None):
+        req = str(requested_col or "").strip()
+        if req and req in all_fields:
+            return req
+        if vlayer is not None and infer_vector_area_mode(vlayer) == "TALHAO" and "Talhao" in all_fields:
+            return "Talhao"
+        for cand in ("Talhao", "TALHAO", "Plot_ID", "Codigo", "ID", "id", "fid"):
             if cand in all_fields:
                 return cand
         return None
 
+    @staticmethod
+    def _write_r_talhoes(payload):
+        csv_cols = write_safe_r_csv(payload["csv_path"], payload["all_fields"], payload["raw_rows"], exclude_cols=("Rotulo",))
+        r_lines = [
+            f"# GEMAP SR1 v{PLUGIN_VERSION} - Análise Estatística de Talhões (Sem ANOVA)",
+            f'setwd("{r_escape_string(payload["rel_dir"])}")',
+            f'dados <- read.csv("{r_escape_string(payload["csv_name"])}", sep=";", dec=".", stringsAsFactors=TRUE, check.names=FALSE)',
+        ]
+        f_col = payload["f_col"]
+        mode_code = payload["mode_code"]
+        for tv in payload["target_vars"]:
+            if tv not in csv_cols:
+                continue
+            qv = r_quote_col(tv)
+            if mode_code == 0:
+                if f_col and f_col in csv_cols:
+                    qg = r_quote_col(f_col)
+                    r_lines.append(f"by(dados${qv}, dados${qg}, summary)")
+                else:
+                    r_lines.append(f"summary(dados${qv})")
+                    r_lines.append(f"shapiro.test(dados${qv})")
+            else:
+                if f_col and f_col in csv_cols:
+                    qg = r_quote_col(f_col)
+                    r_lines.append(f"kruskal.test(dados${qv} ~ dados${qg})")
+                    r_lines.append(f'pairwise.wilcox.test(dados${qv}, dados${qg}, p.adjust.method="holm")')
+        with open(payload["r_script_path"], "w", encoding="utf-8") as fr:
+            fr.write("\n".join(r_lines) + "\n")
+        return payload["r_script_path"]
+
     def processAlgorithm(self, parameters, context, feedback):
+        _check_canceled(feedback)
+        _set_progress(feedback, 5)
+
         vl = self.parameterAsVectorLayer(parameters, self.INPUT_LAYER, context)
         if not vl or not vl.isValid():
             raise QgsProcessingException("Selecione uma camada vetorial válida.")
+        if self._last_vector_layer is None:
+            self._last_vector_layer = vl
+            self._last_vector_id = vl.id()
 
         mode_code = self.parameterAsEnum(parameters, self.ANALYSIS_MODE, context)
         req_col = self.parameterAsString(parameters, self.FIELD_ID_COL, context)
@@ -2116,29 +2765,41 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
         k_std = self.parameterAsDouble(parameters, self.STD_MULTIPLIER, context)
         self._show_report = self.parameterAsBool(parameters, self.SHOW_INTERACTIVE_REPORT, context)
         gen_charts = self.parameterAsBool(parameters, self.GENERATE_CHARTS, context)
+        self._auto_export_pdf = self.parameterAsBool(parameters, self.AUTO_EXPORT_PDF, context)
+        export_xlsx = self.parameterAsBool(parameters, self.EXPORT_XLSX, context)
         exp_r = self.parameterAsBool(parameters, self.EXPORT_R_SCRIPT, context)
+
         raw_dt_param = self.parameterAsString(parameters, self.IMG_DATE, context).strip()
         parsed_idx, parsed_dt = parse_layer_index_and_date(vl.name(), raw_dt_param)
         img_date = normalize_img_date_ddmmaa(raw_dt_param) if raw_dt_param else parsed_dt
         out_dir = self.parameterAsString(parameters, self.OUTPUT_FOLDER, context)
         rel_dir = prepare_reports_dir(out_dir)
-        out_xlsx = self.parameterAsFileOutput(parameters, self.OUTPUT_XLSX, context)
-        if not out_xlsx:
-            tag_m = "Dentro_Talhoes" if mode_code == 0 else "Entre_Talhoes"
-            out_xlsx = os.path.join(rel_dir, f"Relatorio_Talhoes_{parsed_idx}_{tag_m}_{img_date}.xlsx")
+        tag_m = "Dentro_Talhoes" if mode_code == 0 else "Entre_Talhoes"
+
+        user_out_xlsx = self.parameterAsFileOutput(parameters, self.OUTPUT_XLSX, context)
+        default_xlsx_path = os.path.join(rel_dir, f"Relatorio_Talhoes_{parsed_idx}_{tag_m}_{img_date}.xlsx")
+        if user_out_xlsx:
+            out_xlsx = user_out_xlsx
+            should_write_xlsx = True
+        elif export_xlsx:
+            out_xlsx = default_xlsx_path
+            should_write_xlsx = True
+        else:
+            out_xlsx = ""
+            should_write_xlsx = False
 
         all_fields = [fld.name() for fld in vl.fields()]
-        f_col = self._resolve_id_column(req_col, all_fields)
+        f_col = self._resolve_id_column(req_col, all_fields, vlayer=vl)
 
+        exclude_f = set(STRUCTURAL_NON_RESPONSE_FIELDS) | ({f_col} if f_col else set())
         num_fields = [
             fld.name()
             for fld in vl.fields()
-            if fld.isNumeric()
-            and fld.name() not in ("Plot_ID", "Linha", "Coluna", "Class_ID", "fid", "Label_X", "Label_Y")
+            if fld.isNumeric() and fld.name() not in exclude_f
         ]
 
         if resp_str.strip():
-            target_vars = [s.strip() for s in resp_str.split(",") if s.strip() in num_fields]
+            target_vars = [s.strip() for s in resp_str.split(",") if s.strip() in [f.name() for f in vl.fields() if f.isNumeric()]]
         else:
             target_vars = [
                 fn
@@ -2175,38 +2836,25 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
 
         effective_id_col = f_col if f_col is not None else "__talhao_auto_id"
 
-        csv_name = f"Dados_R_Talhoes_{img_date}.csv"
+        csv_name = f"Dados_R_Talhoes_{parsed_idx}_{img_date}.csv"
         csv_path = os.path.join(rel_dir, csv_name)
-        r_script_path = os.path.join(rel_dir, f"Analise_R_Talhoes_{img_date}.R")
-        if exp_r:
-            csv_cols = write_safe_r_csv(csv_path, all_fields, raw_rows, exclude_cols=("Rotulo",))
-            r_lines = [
-                "# GEMAP SR1 v0.24.0 - Análise Estatística de Talhões (Sem ANOVA)",
-                f'setwd("{r_escape_string(rel_dir)}")',
-                f'dados <- read.csv("{r_escape_string(csv_name)}", sep=";", dec=".", stringsAsFactors=TRUE, check.names=FALSE)',
-            ]
-            for tv in target_vars:
-                if tv not in csv_cols:
-                    continue
-                qv = r_quote_col(tv)
-                if mode_code == 0:
-                    if f_col and f_col in csv_cols:
-                        qg = r_quote_col(f_col)
-                        r_lines.append(f"by(dados${qv}, dados${qg}, summary)")
-                    else:
-                        r_lines.append(f"summary(dados${qv})")
-                        r_lines.append(f"shapiro.test(dados${qv})")
-                else:
-                    if f_col and f_col in csv_cols:
-                        qg = r_quote_col(f_col)
-                        r_lines.append(f"kruskal.test(dados${qv} ~ dados${qg})")
-                        r_lines.append(f'pairwise.wilcox.test(dados${qv}, dados${qg}, p.adjust.method="holm")')
-            with open(r_script_path, "w", encoding="utf-8") as fr:
-                fr.write("\n".join(r_lines) + "\n")
+        r_script_path = os.path.join(rel_dir, f"Analise_R_Talhoes_{parsed_idx}_{img_date}.R")
+        self._deferred_r_payload = {
+            "csv_name": csv_name,
+            "csv_path": csv_path,
+            "r_script_path": r_script_path,
+            "rel_dir": rel_dir,
+            "all_fields": all_fields,
+            "raw_rows": raw_rows,
+            "f_col": f_col,
+            "mode_code": mode_code,
+            "target_vars": target_vars,
+        }
+        written_r_path = self._write_r_talhoes(self._deferred_r_payload) if exp_r else ""
 
         results_obj = []
         sheets_out = [("Dados_Talhoes", all_fields, raw_rows)]
-        chart_paths = []
+        chart_items = []
 
         if mode_code == 0:
             grouped_indices = {}
@@ -2226,6 +2874,8 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
                 "Corr_Seq", "Corr_X", "Corr_Y",
             ]
             within_rows = []
+            total_steps = max(1, len(ordered_field_ids) * len(target_vars))
+            done_steps = 0
             for fid_str in ordered_field_ids:
                 idxs_sub = grouped_indices[fid_str]
                 sub_recs = [records[i] for i in idxs_sub]
@@ -2234,6 +2884,9 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
                 clean_fid = sanitize_filename_token(fid_str, "Talhao")
 
                 for tv in target_vars:
+                    _check_canceled(feedback)
+                    done_steps += 1
+                    _set_progress(feedback, 15 + int((done_steps / float(total_steps)) * 75))
                     safe_tv = sanitize_filename_token(tv, "var")
                     res_w = run_within_field_analysis(sub_recs, tv, sub_xs, sub_ys, k_std=k_std, field_label=fid_str)
                     if not res_w:
@@ -2249,63 +2902,11 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
                         round(res_w["r_seq"], 3), round(res_w["r_x"], 3), round(res_w["r_y"], 3),
                     ])
 
-                    if gen_charts and HAS_MPL:
-                        vals_arr = np.asarray(res_w["values"], dtype=np.float64)
-                        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.6))
-                        fig.suptitle(
-                            f"GEMAP / Agronomia Unioeste — Talhão [{fid_str}] | Variável: {tv}\n"
-                            f"Média = {res_w['mean']:.4f} | Mediana = {res_w['median']:.4f} | "
-                            f"CV = {res_w['cv_pct']:.2f}% | IUD = {res_w['iud_pct']:.1f}%",
-                            fontsize=10.2, fontweight="bold", color="#2E4053",
-                        )
-                        if len(vals_arr) >= 2:
-                            ax1.hist(vals_arr, bins=min(20, max(5, len(vals_arr) // 2)), color="#373A68", edgecolor="#FFFFFF", alpha=0.88)
-                            ax1.axvline(res_w["mean"], color="#157006", linestyle="-", linewidth=1.8, label=f"Média ({res_w['mean']:.3f})")
-                            ax1.axvline(res_w["lo_thr"], color="#C62828", linestyle="--", linewidth=1.3, label=f"Corte Baixo ({res_w['lo_thr']:.3f})")
-                            ax1.axvline(res_w["hi_thr"], color="#2E7D32", linestyle="--", linewidth=1.3, label=f"Corte Alto ({res_w['hi_thr']:.3f})")
-                            ax1.set_title("Distribuição e Zonas Internas", fontsize=9.5, fontweight="bold")
-                            ax1.set_xlabel(tv, fontweight="bold")
-                            ax1.set_ylabel("Frequência", fontweight="bold")
-                            ax1.legend(fontsize=7.8)
-                            ax1.grid(axis="y", linestyle="--", alpha=0.4)
-
-                            seq_x = np.arange(1, len(vals_arr) + 1)
-                            ax2.plot(seq_x, vals_arr, marker="o", markersize=4, linestyle="-", color="#00695C", alpha=0.85)
-                            ax2.axhline(res_w["mean"], color="#373A68", linestyle="--", linewidth=1.2)
-                            ax2.fill_between(seq_x, res_w["lo_thr"], res_w["hi_thr"], color="#A6D96A", alpha=0.25, label="Faixa Média (±k·DP)")
-                            ax2.set_title(f"Perfil Espacial / Sequencial (rX={res_w['r_x']:.2f}, rY={res_w['r_y']:.2f})", fontsize=9.5, fontweight="bold")
-                            ax2.set_xlabel("Subunidade / Amostra", fontweight="bold")
-                            ax2.set_ylabel(tv, fontweight="bold")
-                            ax2.legend(fontsize=7.8)
-                            ax2.grid(True, linestyle="--", alpha=0.4)
-                        else:
-                            z_labels = ["Baixo", "Médio", "Alto"]
-                            z_vals = [res_w["pct_baixo"], res_w["pct_medio"], res_w["pct_alto"]]
-                            z_cols = ["#D92230", "#F6D433", "#157006"]
-                            bars_z = ax1.bar(z_labels, z_vals, color=z_cols, alpha=0.9)
-                            ax1.set_ylim(0, max(105.0, max(z_vals) * 1.18))
-                            ax1.set_title(f"Composição de Zonas no Talhão [{fid_str}] (%)", fontsize=9.5, fontweight="bold")
-                            ax1.set_ylabel("Área (%)", fontweight="bold")
-                            ax1.grid(axis="y", linestyle="--", alpha=0.4)
-                            for b_it, zv in zip(bars_z, z_vals):
-                                ax1.text(b_it.get_x() + b_it.get_width() / 2.0, zv + 1.5, f"{zv:.1f}%", ha="center", fontweight="bold", fontsize=9)
-
-                            m_labels = ["Mín", "P10", "Média", "Mediana", "P90", "Máx"]
-                            m_vals = [res_w["min"], res_w["p10"], res_w["mean"], res_w["median"], res_w["p90"], res_w["max"]]
-                            bars_m = ax2.bar(m_labels, m_vals, color="#373A68", alpha=0.9)
-                            ax2.set_title(f"Resumo Intra-Talhão [{fid_str}]", fontsize=9.5, fontweight="bold")
-                            ax2.set_ylabel(tv, fontweight="bold")
-                            ax2.grid(axis="y", linestyle="--", alpha=0.4)
-                            span_m = max(abs(max(m_vals) - min(m_vals)), abs(max(m_vals)) * 0.15, 1e-3)
-                            ax2.set_ylim(min(0.0, min(m_vals) - 0.08 * span_m), max(m_vals) + 0.18 * span_m)
-                            for b_it, mv in zip(bars_m, m_vals):
-                                ax2.text(b_it.get_x() + b_it.get_width() / 2.0, mv + 0.02 * span_m, f"{mv:.3f}", ha="center", fontweight="bold", fontsize=8)
-
-                        plt.tight_layout()
+                    if gen_charts and HAS_MPL_ENGINE:
                         c_path = os.path.join(rel_dir, f"Grafico_Dentro_Talhao_{clean_fid}_{safe_tv}_{img_date}.png")
-                        fig.savefig(c_path, dpi=300)
-                        plt.close(fig)
-                        chart_paths.append(c_path)
+                        c_meta = render_within_field_chart(res_w, c_path, img_date=img_date)
+                        if c_meta:
+                            chart_items.append(c_meta)
 
             if within_rows:
                 sheets_out.append(("Resumo_Dentro_Talhoes", within_headers, within_rows))
@@ -2323,7 +2924,10 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
             ]
             pair_rows = []
 
-            for tv in target_vars:
+            total_v = max(1, len(target_vars))
+            for v_i, tv in enumerate(target_vars):
+                _check_canceled(feedback)
+                _set_progress(feedback, 15 + int((v_i / float(total_v)) * 75))
                 safe_tv = sanitize_filename_token(tv, "var")
                 res_b = run_between_fields_analysis(records, tv, effective_id_col)
                 if not res_b:
@@ -2349,57 +2953,11 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
                         prw["stat_label"], round(prw["p_raw"], 5), round(prw["p_adj"], 5), prw["ci_95"],
                     ])
 
-                if gen_charts and HAS_MPL:
-                    g_ord = res_b["sorted_groups"]
-                    m_ord = [res_b["group_stats"][g]["mean"] for g in g_ord]
-                    sd_ord = [res_b["group_stats"][g]["sd"] for g in g_ord]
-                    let_ord = [res_b["letters"][g] for g in g_ord]
-
-                    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.8))
-                    fig.suptitle(
-                        f"GEMAP / Agronomia Unioeste — Comparação Entre Talhões ({res_b['test_name']}): {tv}\n"
-                        f"Estatística = {res_b['global_stat']:.3f} | p = {res_b['global_p']:.4f}",
-                        fontsize=10.2, fontweight="bold", color="#2E4053",
-                    )
-                    x_pos = np.arange(len(g_ord))
-                    bars = ax1.bar(x_pos, m_ord, yerr=sd_ord, capsize=4, color="#2E4053", alpha=0.9)
-                    ax1.set_xticks(x_pos)
-                    ax1.set_xticklabels(g_ord, rotation=25, fontweight="bold")
-                    ax1.set_ylabel(tv, fontweight="bold")
-                    ax1.set_title("Médias + Agrupamento (5%)", fontsize=9.5, fontweight="bold")
-                    ax1.grid(axis="y", linestyle="--", alpha=0.4)
-
-                    y_max = max([m + s for m, s in zip(m_ord, sd_ord)] + [1e-4])
-                    y_min = min([m - s for m, s in zip(m_ord, sd_ord)] + [0.0])
-                    span = max(abs(y_max - y_min), abs(y_max) * 0.2, 1e-3)
-                    ax1.set_ylim(min(0.0, y_min - 0.08 * span), y_max + 0.24 * span)
-
-                    for bar_item, m_v, s_v, l_txt in zip(bars, m_ord, sd_ord, let_ord):
-                        lbl_s = f"{m_v:.3f}\n({l_txt})" if l_txt != "-" else f"{m_v:.3f}"
-                        ax1.text(
-                            bar_item.get_x() + bar_item.get_width() / 2.0,
-                            m_v + s_v + 0.03 * span,
-                            lbl_s,
-                            ha="center", va="bottom", fontsize=8.2, fontweight="bold",
-                        )
-
-                    box_data = [res_b["groups"][g] for g in g_ord]
-                    try:
-                        bp = ax2.boxplot(box_data, tick_labels=g_ord, patch_artist=True)
-                    except TypeError:
-                        bp = ax2.boxplot(box_data, labels=g_ord, patch_artist=True)
-                    for patch in bp["boxes"]:
-                        patch.set_facecolor("#F9E79F")
-                        patch.set_edgecolor("#B7950B")
-                    ax2.set_xticklabels(g_ord, rotation=25, fontweight="bold")
-                    ax2.set_title("Distribuição (Mediana e IQR) por Talhão", fontsize=9.5, fontweight="bold")
-                    ax2.grid(axis="y", linestyle="--", alpha=0.4)
-
-                    plt.tight_layout()
+                if gen_charts and HAS_MPL_ENGINE:
                     c_path = os.path.join(rel_dir, f"Grafico_Entre_Talhoes_{safe_tv}_{img_date}.png")
-                    fig.savefig(c_path, dpi=300)
-                    plt.close(fig)
-                    chart_paths.append(c_path)
+                    c_meta = render_between_fields_chart(res_b, c_path, img_date=img_date)
+                    if c_meta:
+                        chart_items.append(c_meta)
 
             if global_rows:
                 sheets_out.append(("Teste_Global_Talhoes", global_headers, global_rows))
@@ -2408,26 +2966,109 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
             if pair_rows:
                 sheets_out.append(("Comparacoes_Pareadas", pair_headers, pair_rows))
 
-        write_multi_sheet_xlsx(out_xlsx, sheets_out)
+        self._deferred_xlsx_payload = {"path": (out_xlsx or default_xlsx_path), "sheets": sheets_out}
+        if should_write_xlsx and out_xlsx:
+            write_multi_sheet_xlsx(out_xlsx, sheets_out)
+
+        stem = build_clean_report_stem(f"Relatorio_Talhoes_{tag_m}", vl.name(), img_date)
+        json_path = os.path.join(rel_dir, f"{stem}.json")
+        opt_out = {}
+        if should_write_xlsx and out_xlsx and os.path.exists(out_xlsx):
+            opt_out["xlsx"] = out_xlsx
+        if written_r_path and os.path.exists(written_r_path):
+            opt_out["r_script"] = written_r_path
+            opt_out["r_csv"] = csv_path
+
+        bundle = create_report_bundle(
+            scope="TALHOES",
+            index_name=parsed_idx,
+            date_tag=img_date,
+            results=results_obj,
+            chart_items=chart_items,
+            spatial_context=_build_spatial_context(vl, self._last_raster_layer),
+            processing_params={
+                "analysis_mode": tag_m,
+                "field_id_col": f_col or "ID_Feicao",
+                "k_std": k_std,
+                "variables": target_vars,
+            },
+            source_paths=[vl.source().split("|")[0]],
+            optional_outputs=opt_out,
+        )
+        save_report_bundle_json(bundle, json_path)
+
         self._last_mode = mode_code
         self._last_results = results_obj
-        self._last_charts = chart_paths
+        self._last_charts = chart_items
         self._last_out_dir = rel_dir
-        self._last_out_xlsx = out_xlsx
+        self._last_out_xlsx = out_xlsx if (should_write_xlsx and out_xlsx) else ""
+        self._last_json_path = json_path
+        self._last_bundle = bundle
+        _set_progress(feedback, 100)
 
-        return {self.OUTPUT_FOLDER: rel_dir, self.OUTPUT_XLSX: out_xlsx}
+        ret = {self.OUTPUT_FOLDER: rel_dir, self.OUTPUT_JSON: json_path}
+        if self._last_out_xlsx:
+            ret[self.OUTPUT_XLSX] = self._last_out_xlsx
+        self._last_return_dict = dict(ret)
+        return ret
 
     def postProcessAlgorithm(self, context, feedback):
+        proj = context.project() if context is not None else QgsProject.instance()
+        v_lyr = proj.mapLayer(self._last_vector_id) if (proj and self._last_vector_id) else self._last_vector_layer
+        r_lyr = proj.mapLayer(self._last_raster_id) if (proj and self._last_raster_id) else self._last_raster_layer
+        plugin_dir = os.path.dirname(os.path.dirname(__file__))
+
+        pdf_out = ""
+        if self._auto_export_pdf and self._last_bundle and self._last_json_path:
+            try:
+                pdf_target = os.path.splitext(self._last_json_path)[0] + ".pdf"
+                export_bundle_to_cartographic_pdf(
+                    self._last_bundle,
+                    pdf_target,
+                    project=proj,
+                    vector_layer=v_lyr,
+                    raster_layer=r_lyr,
+                    include_charts=True,
+                    plugin_dir=plugin_dir,
+                    dpi=300,
+                )
+                pdf_out = pdf_target
+                self._last_return_dict[self.OUTPUT_PDF] = pdf_out
+            except Exception as e_pdf:
+                feedback.pushWarning(f"Erro ao gerar PDF Cartográfico automático: {e_pdf}")
+
         if self._show_report and self._last_results:
             try:
                 from ..gui.field_report_dialog import RelatorioTalhoesDialog
+
+                xlsx_payload = self._deferred_xlsx_payload
+                r_payload = self._deferred_r_payload
+
+                def _on_export_xlsx():
+                    if not xlsx_payload:
+                        return ""
+                    write_multi_sheet_xlsx(xlsx_payload["path"], xlsx_payload["sheets"])
+                    return xlsx_payload["path"]
+
+                def _on_export_r():
+                    if not r_payload:
+                        return ""
+                    return self._write_r_talhoes(r_payload)
+
                 dlg = RelatorioTalhoesDialog(
                     self._last_mode,
                     self._last_results,
                     self._last_charts,
                     self._last_out_dir,
                     self._last_out_xlsx,
-                    os.path.dirname(os.path.dirname(__file__)),
+                    plugin_dir,
+                    report_bundle=self._last_bundle,
+                    json_path=self._last_json_path,
+                    vector_layer=v_lyr,
+                    raster_layer=r_lyr,
+                    iface=_get_qgis_iface(),
+                    on_export_xlsx=_on_export_xlsx,
+                    on_export_r=_on_export_r,
                 )
                 _ACTIVE_REPORT_DIALOGS.append(dlg)
                 dlg.finished.connect(
@@ -2440,6 +3081,9 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
                 dlg.activateWindow()
             except Exception as e_ui:
                 feedback.pushWarning(f"Erro ao abrir relatório de talhões: {e_ui}")
+
+        if pdf_out:
+            return dict(self._last_return_dict)
         return super().postProcessAlgorithm(context, feedback)
 
     def name(self):
@@ -2468,9 +3112,13 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
     RESPONSE_FIELDS = "RESPONSE_FIELDS"
     SHOW_INTERACTIVE_REPORT = "SHOW_INTERACTIVE_REPORT"
     GENERATE_CHARTS = "GENERATE_CHARTS"
+    AUTO_EXPORT_PDF = "AUTO_EXPORT_PDF"
+    EXPORT_XLSX = "EXPORT_XLSX"
     EXPORT_R_SCRIPT = "EXPORT_R_SCRIPT"
     OUTPUT_FOLDER = "OUTPUT_FOLDER"
     OUTPUT_XLSX = "OUTPUT_XLSX"
+    OUTPUT_JSON = "OUTPUT_JSON"
+    OUTPUT_PDF = "OUTPUT_PDF"
 
     def __init__(self):
         super().__init__()
@@ -2478,7 +3126,16 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
         self._last_charts = []
         self._last_out_dir = ""
         self._last_out_xlsx = ""
+        self._last_json_path = ""
+        self._last_bundle = None
+        self._last_vector_layer = None
+        self._last_raster_layer = None
+        self._last_return_dict = {}
+        self._project_vec_snapshot = None
         self._show_report = True
+        self._auto_export_pdf = False
+        self._deferred_xlsx_payload = None
+        self._deferred_r_payload = None
 
     def initAlgorithm(self, config=None):
         self.addParameter(
@@ -2536,9 +3193,23 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
         )
         self.addParameter(
             QgsProcessingParameterBoolean(
+                self.AUTO_EXPORT_PDF,
+                "8. Gerar PDF Cartográfico (300 DPI) Automaticamente",
+                False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.EXPORT_XLSX,
+                "Exportar Planilha Excel (.xlsx) [Opcional]",
+                False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
                 self.EXPORT_R_SCRIPT,
-                "8. Gerar .CSV e Script .R Longitudinal",
-                True,
+                "Exportar .CSV e Script .R Longitudinal [Opcional]",
+                False,
             )
         )
         self.addParameter(
@@ -2550,18 +3221,31 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterFileDestination(
                 self.OUTPUT_XLSX,
-                "Saída: Planilha de Série Temporal (.xlsx)",
+                "Saída: Planilha de Série Temporal (.xlsx) [Opcional]",
                 fileFilter="Planilha Excel (*.xlsx)",
                 optional=True,
             )
         )
 
-    def _collect_series_layers(self, raw_spec, id_col, context):
-        """Coleta e consolida camadas vetoriais por data DDMMAA, expandindo subcamadas
-        de GeoPackages consolidados (Opção B) na pasta de resultados ou na subpasta Vetores/."""
+    def prepareAlgorithm(self, parameters, context, feedback):
+        """Captura snapshot seguro das camadas vetoriais do projeto na Main Thread."""
         proj = context.project() if (context is not None and context.project() is not None) else QgsProject.instance()
         proj_layers = list(proj.mapLayers().values()) if proj else []
-        vec_layers = [l for l in proj_layers if isinstance(l, QgsVectorLayer) and l.isValid()]
+        self._project_vec_snapshot = [
+            l for l in proj_layers if isinstance(l, QgsVectorLayer) and l.isValid()
+        ]
+        self._last_raster_layer = _find_matching_raster_in_project(proj)
+        return True
+
+    def _collect_series_layers(self, raw_spec, id_col, context):
+        """Coleta e consolida camadas vetoriais por data DDMMAA, expandindo subcamadas
+        de GeoPackages consolidados na pasta de resultados ou na subpasta Vetores/."""
+        if self._project_vec_snapshot is not None:
+            vec_layers = list(self._project_vec_snapshot)
+        else:
+            proj = context.project() if (context is not None and context.project() is not None) else QgsProject.instance()
+            proj_layers = list(proj.mapLayers().values()) if proj else []
+            vec_layers = [l for l in proj_layers if isinstance(l, QgsVectorLayer) and l.isValid()]
 
         candidates = []
         spec_clean = (raw_spec or "").strip()
@@ -2633,6 +3317,7 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
                 "sort_key": (dt_c[4:6] + dt_c[2:4] + dt_c[0:2]) if len(dt_c) == 6 else dt_c,
                 "records_by_uid": {},
                 "ordered_uids": [],
+                "ref_layer": lyr,
             })
 
             for r_i, ft in enumerate(lyr.getFeatures()):
@@ -2662,12 +3347,29 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
                 "sort_key": entry["sort_key"],
                 "records": recs,
                 "numeric_fields": list(numeric_fields_union),
+                "ref_layer": entry.get("ref_layer"),
             })
 
         parsed_items.sort(key=lambda it: it["sort_key"])
         return parsed_items
 
+    @staticmethod
+    def _write_r_ts(payload):
+        write_safe_r_csv(payload["r_csv"], payload["unit_headers"], payload["unit_rows"], exclude_cols=())
+        r_lines = [
+            f"# GEMAP SR1 v{PLUGIN_VERSION} - Série Temporal",
+            f'setwd("{r_escape_string(payload["rel_dir"])}")',
+            f'ts_df <- read.csv("{r_escape_string(payload["r_csv_name"])}", sep=";", dec=".", stringsAsFactors=TRUE, check.names=FALSE)',
+            "summary(ts_df)",
+        ]
+        with open(payload["r_scr"], "w", encoding="utf-8") as fr:
+            fr.write("\n".join(r_lines) + "\n")
+        return payload["r_scr"]
+
     def processAlgorithm(self, parameters, context, feedback):
+        _check_canceled(feedback)
+        _set_progress(feedback, 5)
+
         raw_spec = self.parameterAsString(parameters, self.LAYERS_OR_DIR, context)
         id_col = self.parameterAsString(parameters, self.ID_COL, context).strip() or "Plot_ID"
         treat_col = self.parameterAsString(parameters, self.TREAT_COL, context).strip() or None
@@ -2675,11 +3377,13 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
         resp_str = self.parameterAsString(parameters, self.RESPONSE_FIELDS, context)
         self._show_report = self.parameterAsBool(parameters, self.SHOW_INTERACTIVE_REPORT, context)
         gen_charts = self.parameterAsBool(parameters, self.GENERATE_CHARTS, context)
+        self._auto_export_pdf = self.parameterAsBool(parameters, self.AUTO_EXPORT_PDF, context)
+        export_xlsx = self.parameterAsBool(parameters, self.EXPORT_XLSX, context)
         exp_r = self.parameterAsBool(parameters, self.EXPORT_R_SCRIPT, context)
 
         out_dir = self.parameterAsString(parameters, self.OUTPUT_FOLDER, context)
         rel_dir = prepare_reports_dir(out_dir)
-        out_xlsx = self.parameterAsFileOutput(parameters, self.OUTPUT_XLSX, context)
+        user_out_xlsx = self.parameterAsFileOutput(parameters, self.OUTPUT_XLSX, context)
 
         series_items = self._collect_series_layers(raw_spec, id_col, context)
         if len(series_items) < 2:
@@ -2688,19 +3392,50 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
                 "no projeto ou em uma pasta para executar a análise de série temporal."
             )
 
+        self._last_vector_layer = series_items[-1].get("ref_layer")
         idx_label = sanitize_filename_token(series_items[0]["index_name"], "INDICE")
         dt_ini = sanitize_filename_token(series_items[0]["date"], "D1")
         dt_fim = sanitize_filename_token(series_items[-1]["date"], "D2")
         span_tag = f"{dt_ini}_a_{dt_fim}"
 
-        if not out_xlsx:
-            out_xlsx = os.path.join(rel_dir, f"Relatorio_Serie_Temporal_{idx_label}_{span_tag}.xlsx")
+        default_xlsx_path = os.path.join(rel_dir, f"Relatorio_Serie_Temporal_{idx_label}_{span_tag}.xlsx")
+        if user_out_xlsx:
+            out_xlsx = user_out_xlsx
+            should_write_xlsx = True
+        elif export_xlsx:
+            out_xlsx = default_xlsx_path
+            should_write_xlsx = True
+        else:
+            out_xlsx = ""
+            should_write_xlsx = False
+
+        # Valida se treat_col e block_col realmente existem nos registros (evita ANOVA espúria em TALHAO)
+        sample_recs = [r for it in series_items for r in it.get("records", [])]
+        eff_treat_col = None
+        if treat_col:
+            non_empty_t = {
+                str(r.get(treat_col)).strip()
+                for r in sample_recs
+                if treat_col in r and r.get(treat_col) is not None and str(r.get(treat_col)).strip() != ""
+            }
+            if len(non_empty_t) >= 2:
+                eff_treat_col = treat_col
+
+        eff_block_col = None
+        ts_design_mode = 0
+        if block_col:
+            non_empty_b = {
+                str(r.get(block_col)).strip()
+                for r in sample_recs
+                if block_col in r and r.get(block_col) is not None and str(r.get(block_col)).strip() != ""
+            }
+            if len(non_empty_b) >= 2:
+                eff_block_col = block_col
+                ts_design_mode = 1
 
         common_num_flds = list(series_items[0]["numeric_fields"])
-        num_cands = [
-            fn for fn in common_num_flds
-            if fn not in ("Plot_ID", "Linha", "Coluna", "Class_ID", "fid", "Label_X", "Label_Y", id_col, treat_col or "", block_col or "")
-        ]
+        excl = set(STRUCTURAL_NON_RESPONSE_FIELDS) | {id_col, treat_col or "", block_col or ""}
+        num_cands = [fn for fn in common_num_flds if fn not in excl]
         if resp_str.strip():
             target_vars = [s.strip() for s in resp_str.split(",") if s.strip() in common_num_flds]
         else:
@@ -2717,7 +3452,7 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
 
         results_obj = []
         sheets_out = []
-        chart_paths = []
+        chart_items = []
 
         evo_headers = ["Variavel", "Data_DDMMAA", "Data", "N", "Media", "Mediana", "DP", "EP", "CV_Pct", "Grupo_Temporal"]
         evo_rows = []
@@ -2726,10 +3461,18 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
         unit_headers = ["Variavel", "Unidade_ID", "Tratamento", "Bloco", "Valor_Inicial", "Valor_Final", "Pico", "Data_Pico", "Delta_Abs", "Delta_Pct", "Taxa_Diaria", "AACVV"]
         unit_rows = []
 
-        for tv in target_vars:
+        total_v = max(1, len(target_vars))
+        for v_i, tv in enumerate(target_vars):
+            _check_canceled(feedback)
+            _set_progress(feedback, 15 + int((v_i / float(total_v)) * 75))
             safe_tv = sanitize_filename_token(tv, "var")
             res_ts = run_time_series_analysis(
-                series_items, tv, id_col=id_col, treat_col=treat_col, block_col=block_col
+                series_items,
+                tv,
+                id_col=id_col,
+                treat_col=eff_treat_col,
+                block_col=eff_block_col,
+                design_mode=ts_design_mode,
             )
             if not res_ts:
                 continue
@@ -2762,70 +3505,11 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
                     round(um_it["daily_rate"], 5), round(um_it["aacvv"], 4),
                 ])
 
-            if gen_charts and HAS_MPL:
-                d_lbls = res_ts["date_labels"]
-                x_idx = np.arange(len(d_lbls))
-                fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.8))
-                fig.suptitle(
-                    f"GEMAP / Agronomia Unioeste — Série Temporal ({idx_label}): {tv}\n"
-                    f"Período: {d_lbls[0]} a {d_lbls[-1]} | Unidades: {res_ts['n_units']} | p = {res_ts['global_p']:.4f}",
-                    fontsize=10.2, fontweight="bold", color="#373A68",
-                )
-                if res_ts.get("treat_summary"):
-                    for t_grp in res_ts["treat_summary"]:
-                        c_means = [c["mean"] for c in t_grp["curve"]]
-                        c_ses = [c["se"] for c in t_grp["curve"]]
-                        ax1.errorbar(x_idx, c_means, yerr=c_ses, marker="o", capsize=3, linewidth=1.8, label=t_grp["treat"])
-                    ax1.legend(fontsize=7.8)
-                else:
-                    g_means = [d["mean"] for d in res_ts["date_summary"]]
-                    g_ses = [d["se"] for d in res_ts["date_summary"]]
-                    ax1.errorbar(x_idx, g_means, yerr=g_ses, marker="o", capsize=4, linewidth=2.0, color="#157006")
-                    for xi, dl_i, mv, sv in zip(x_idx, d_lbls, g_means, g_ses):
-                        if math.isfinite(mv):
-                            lt_d = d_letters.get(dl_i, "")
-                            tag_d = f"{mv:.3f}\n({lt_d})".replace(".", ",") if lt_d else f"{mv:.3f}".replace(".", ",")
-                            ax1.text(xi, mv + sv, tag_d, ha="center", va="bottom", fontsize=8, fontweight="bold")
-
-                ax1.set_xticks(x_idx)
-                ax1.set_xticklabels(d_lbls, rotation=20, fontweight="bold")
-                ax1.set_ylabel(tv, fontweight="bold")
-                ax1.set_title("Curva Temporal (Média ± EP)", fontsize=9.5, fontweight="bold")
-                ax1.grid(True, linestyle="--", alpha=0.4)
-
-                if res_ts.get("treat_summary"):
-                    t_nms = [t_g["treat"] for t_g in res_ts["treat_summary"]]
-                    t_aacs = [t_g["mean_aacvv"] for t_g in res_ts["treat_summary"]]
-                    t_sds = [t_g["sd_aacvv"] for t_g in res_ts["treat_summary"]]
-                    t_lets = [t_g.get("letter_aacvv", "") for t_g in res_ts["treat_summary"]]
-                    xp2 = np.arange(len(t_nms))
-                    bars_t = ax2.bar(xp2, t_aacs, yerr=t_sds, capsize=4, color="#373A68", alpha=0.9)
-                    ax2.set_xticks(xp2)
-                    ax2.set_xticklabels(t_nms, rotation=25, fontweight="bold")
-                    ax2.set_ylabel("AACVV", fontweight="bold")
-                    ax2.set_title("Área Abaixo da Curva (AACVV) por Tratamento", fontsize=9.5, fontweight="bold")
-                    ax2.grid(axis="y", linestyle="--", alpha=0.4)
-                    ymax_a = max([m + s for m, s in zip(t_aacs, t_sds)] + [1e-4])
-                    ax2.set_ylim(0, ymax_a * 1.22)
-                    for b_it, mv_a, sv_a, lt_a in zip(bars_t, t_aacs, t_sds, t_lets):
-                        txt_a = f"{mv_a:.2f}\n({lt_a})" if lt_a else f"{mv_a:.2f}"
-                        ax2.text(b_it.get_x() + b_it.get_width() / 2.0, mv_a + sv_a + 0.02 * ymax_a, txt_a, ha="center", va="bottom", fontsize=8, fontweight="bold")
-                else:
-                    u_nms = [u["unit_id"] for u in res_ts["unit_metrics"][:15]]
-                    u_aacs = [u["aacvv"] for u in res_ts["unit_metrics"][:15]]
-                    xp2 = np.arange(len(u_nms))
-                    ax2.bar(xp2, u_aacs, color="#2E4053", alpha=0.9)
-                    ax2.set_xticks(xp2)
-                    ax2.set_xticklabels(u_nms, rotation=30, fontweight="bold")
-                    ax2.set_ylabel("AACVV", fontweight="bold")
-                    ax2.set_title("Área Abaixo da Curva (AACVV) por Unidade/Talhão", fontsize=9.5, fontweight="bold")
-                    ax2.grid(axis="y", linestyle="--", alpha=0.4)
-
-                plt.tight_layout()
+            if gen_charts and HAS_MPL_ENGINE:
                 c_path = os.path.join(rel_dir, f"Grafico_Serie_Temporal_{safe_tv}_{span_tag}.png")
-                fig.savefig(c_path, dpi=300)
-                plt.close(fig)
-                chart_paths.append(c_path)
+                c_meta = render_time_series_chart(res_ts, c_path)
+                if c_meta:
+                    chart_items.append(c_meta)
 
         if evo_rows:
             sheets_out.append(("Evolucao_Por_Data", evo_headers, evo_rows))
@@ -2834,39 +3518,120 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
         if unit_rows:
             sheets_out.append(("Metricas_Longitudinais_AACVV", unit_headers, unit_rows))
 
-        if exp_r:
-            r_csv_name = f"Dados_R_Serie_Temporal_{idx_label}_{span_tag}.csv"
-            r_csv = os.path.join(rel_dir, r_csv_name)
-            r_scr = os.path.join(rel_dir, f"Analise_R_Serie_Temporal_{idx_label}_{span_tag}.R")
-            write_safe_r_csv(r_csv, unit_headers, unit_rows, exclude_cols=())
-            r_lines = [
-                "# GEMAP SR1 v0.24.0 - Série Temporal",
-                f'setwd("{r_escape_string(rel_dir)}")',
-                f'ts_df <- read.csv("{r_escape_string(r_csv_name)}", sep=";", dec=".", stringsAsFactors=TRUE, check.names=FALSE)',
-                "summary(ts_df)",
-            ]
-            with open(r_scr, "w", encoding="utf-8") as fr:
-                fr.write("\n".join(r_lines) + "\n")
+        r_csv_name = f"Dados_R_Serie_Temporal_{idx_label}_{span_tag}.csv"
+        r_csv = os.path.join(rel_dir, r_csv_name)
+        r_scr = os.path.join(rel_dir, f"Analise_R_Serie_Temporal_{idx_label}_{span_tag}.R")
+        self._deferred_r_payload = {
+            "r_csv_name": r_csv_name,
+            "r_csv": r_csv,
+            "r_scr": r_scr,
+            "rel_dir": rel_dir,
+            "unit_headers": unit_headers,
+            "unit_rows": unit_rows,
+        }
+        written_r_path = self._write_r_ts(self._deferred_r_payload) if exp_r else ""
 
-        write_multi_sheet_xlsx(out_xlsx, sheets_out)
+        self._deferred_xlsx_payload = {"path": (out_xlsx or default_xlsx_path), "sheets": sheets_out}
+        if should_write_xlsx and out_xlsx:
+            write_multi_sheet_xlsx(out_xlsx, sheets_out)
+
+        json_path = os.path.join(rel_dir, f"Relatorio_Serie_Temporal_{idx_label}_{span_tag}.json")
+        opt_out = {}
+        if should_write_xlsx and out_xlsx and os.path.exists(out_xlsx):
+            opt_out["xlsx"] = out_xlsx
+        if written_r_path and os.path.exists(written_r_path):
+            opt_out["r_script"] = written_r_path
+            opt_out["r_csv"] = r_csv
+
+        bundle = create_report_bundle(
+            scope="SERIE_TEMPORAL",
+            index_name=idx_label,
+            date_tag=span_tag,
+            results=results_obj,
+            chart_items=chart_items,
+            spatial_context=_build_spatial_context(self._last_vector_layer, self._last_raster_layer),
+            processing_params={
+                "id_col": id_col,
+                "treat_col": eff_treat_col,
+                "block_col": eff_block_col,
+                "aacvv_design_mode": ("DBC" if ts_design_mode == 1 else "DIC"),
+                "dates": [it["date"] for it in series_items],
+                "variables": target_vars,
+            },
+            source_paths=[raw_spec] if raw_spec else [],
+            optional_outputs=opt_out,
+        )
+        save_report_bundle_json(bundle, json_path)
+
         self._last_results = results_obj
-        self._last_charts = chart_paths
+        self._last_charts = chart_items
         self._last_out_dir = rel_dir
-        self._last_out_xlsx = out_xlsx
+        self._last_out_xlsx = out_xlsx if (should_write_xlsx and out_xlsx) else ""
+        self._last_json_path = json_path
+        self._last_bundle = bundle
+        _set_progress(feedback, 100)
 
-        return {self.OUTPUT_FOLDER: rel_dir, self.OUTPUT_XLSX: out_xlsx}
+        ret = {self.OUTPUT_FOLDER: rel_dir, self.OUTPUT_JSON: json_path}
+        if self._last_out_xlsx:
+            ret[self.OUTPUT_XLSX] = self._last_out_xlsx
+        self._last_return_dict = dict(ret)
+        return ret
 
     def postProcessAlgorithm(self, context, feedback):
+        proj = context.project() if context is not None else QgsProject.instance()
+        plugin_dir = os.path.dirname(os.path.dirname(__file__))
+
+        pdf_out = ""
+        if self._auto_export_pdf and self._last_bundle and self._last_json_path:
+            try:
+                pdf_target = os.path.splitext(self._last_json_path)[0] + ".pdf"
+                export_bundle_to_cartographic_pdf(
+                    self._last_bundle,
+                    pdf_target,
+                    project=proj,
+                    vector_layer=self._last_vector_layer,
+                    raster_layer=self._last_raster_layer,
+                    include_charts=True,
+                    plugin_dir=plugin_dir,
+                    dpi=300,
+                )
+                pdf_out = pdf_target
+                self._last_return_dict[self.OUTPUT_PDF] = pdf_out
+            except Exception as e_pdf:
+                feedback.pushWarning(f"Erro ao gerar PDF Cartográfico de série temporal: {e_pdf}")
+
         if self._show_report and self._last_results:
             try:
                 from ..gui.field_report_dialog import RelatorioTalhoesDialog
+
+                xlsx_payload = self._deferred_xlsx_payload
+                r_payload = self._deferred_r_payload
+
+                def _on_export_xlsx():
+                    if not xlsx_payload:
+                        return ""
+                    write_multi_sheet_xlsx(xlsx_payload["path"], xlsx_payload["sheets"])
+                    return xlsx_payload["path"]
+
+                def _on_export_r():
+                    if not r_payload:
+                        return ""
+                    return self._write_r_ts(r_payload)
+
                 dlg = RelatorioTalhoesDialog(
                     2,
                     self._last_results,
                     self._last_charts,
                     self._last_out_dir,
                     self._last_out_xlsx,
-                    os.path.dirname(os.path.dirname(__file__)),
+                    plugin_dir,
+                    report_bundle=self._last_bundle,
+                    json_path=self._last_json_path,
+                    vector_layer=self._last_vector_layer,
+                    raster_layer=self._last_raster_layer,
+                    iface=_get_qgis_iface(),
+                    on_export_xlsx=_on_export_xlsx,
+                    on_export_r=_on_export_r,
                 )
                 _ACTIVE_REPORT_DIALOGS.append(dlg)
                 dlg.finished.connect(
@@ -2879,6 +3644,10 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
                 dlg.activateWindow()
             except Exception as e_ui:
                 feedback.pushWarning(f"Erro ao abrir painel de série temporal: {e_ui}")
+
+        self._project_vec_snapshot = None
+        if pdf_out:
+            return dict(self._last_return_dict)
         return super().postProcessAlgorithm(context, feedback)
 
     def name(self):

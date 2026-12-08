@@ -10,6 +10,21 @@ except ImportError:
     HAS_SCIPY_STATS = False
 
 
+STRUCTURAL_NON_RESPONSE_FIELDS = {
+    "Plot_ID",
+    "Linha",
+    "Coluna",
+    "Class_ID",
+    "fid",
+    "Label_X",
+    "Label_Y",
+    "Area_ha",
+    "Area_m2",
+    "Parcela_ID",
+    "Repeticao",
+}
+
+
 def _idx_to_letters(idx):
     """Converte índice 0, 1, ..., 25, 26... em 'a', 'b', ..., 'z', 'aa'..."""
     res = ""
@@ -20,16 +35,86 @@ def _idx_to_letters(idx):
     return res
 
 
-def get_tukey_q_crit(k, df_err):
+def _sig_code(p_val):
+    if p_val is None or not math.isfinite(float(p_val)):
+        return ""
+    pv = float(p_val)
+    if pv < 0.01:
+        return "**"
+    if pv < 0.05:
+        return "*"
+    return "ns"
+
+
+def _f_sf_safe(f_val, df1, df2):
+    if not math.isfinite(float(f_val)) or float(f_val) <= 0.0:
+        return 1.0
+    if HAS_SCIPY_STATS:
+        try:
+            pv = float(sp_stats.f.sf(float(f_val), float(df1), float(df2)))
+            if math.isfinite(pv):
+                return max(0.0, min(1.0, pv))
+        except Exception:
+            pass
+    return 0.0 if float(f_val) > 4.0 else 0.5
+
+
+def _compute_assumptions(residuals, groups_list):
+    """Calcula pressupostos de normalidade (Shapiro-Wilk) e homogeneidade (Bartlett e Levene mediano)."""
+    shapiro_w, shapiro_p = 1.0, 1.0
+    bartlett_stat, bartlett_p = 0.0, 1.0
+    levene_stat, levene_p = 0.0, 1.0
+
+    if not HAS_SCIPY_STATS:
+        return shapiro_w, shapiro_p, bartlett_stat, bartlett_p, levene_stat, levene_p
+
+    res_arr = np.asarray([float(x) for x in (residuals or []) if math.isfinite(float(x))], dtype=np.float64)
+    if 3 <= res_arr.size <= 5000 and float(np.std(res_arr)) > 1e-12:
+        try:
+            sw = sp_stats.shapiro(res_arr)
+            shapiro_w = float(sw[0])
+            shapiro_p = float(sw[1])
+        except Exception:
+            pass
+
+    valid_g = [
+        np.asarray([float(v) for v in grp if math.isfinite(float(v))], dtype=np.float64)
+        for grp in (groups_list or [])
+    ]
+    valid_g = [g for g in valid_g if g.size >= 2]
+    if len(valid_g) >= 2:
+        if all(float(np.var(g, ddof=1)) > 1e-14 for g in valid_g):
+            try:
+                bt = sp_stats.bartlett(*valid_g)
+                if math.isfinite(float(bt[0])) and math.isfinite(float(bt[1])):
+                    bartlett_stat = float(bt[0])
+                    bartlett_p = float(bt[1])
+            except Exception:
+                pass
+        try:
+            lv = sp_stats.levene(*valid_g, center="median")
+            if math.isfinite(float(lv[0])) and math.isfinite(float(lv[1])):
+                levene_stat = float(lv[0])
+                levene_p = float(lv[1])
+        except Exception:
+            pass
+
+    return shapiro_w, shapiro_p, bartlett_stat, bartlett_p, levene_stat, levene_p
+
+
+def get_tukey_q_crit(k, df_err, alpha=0.05):
+    conf = max(0.5, min(0.9999, 1.0 - float(alpha)))
+    df_eff = max(1.0, float(df_err))
     if HAS_SCIPY_STATS and hasattr(sp_stats, "studentized_range"):
         try:
-            q_val = float(sp_stats.studentized_range.ppf(0.95, k, max(1, df_err)))
+            q_val = float(sp_stats.studentized_range.ppf(conf, int(max(2, k)), df_eff))
             if math.isfinite(q_val) and q_val > 0:
                 return q_val
         except Exception:
             pass
-    t_crit = 1.96 + (2.4 / max(1.0, float(df_err)))
-    return t_crit * math.sqrt(2.0) * (1.0 + 0.16 * math.log(max(2, k)))
+    z_base = 2.576 if float(alpha) <= 0.015 else 1.96
+    t_crit = z_base + (2.4 / df_eff)
+    return t_crit * math.sqrt(2.0) * (1.0 + 0.16 * math.log(max(2, int(k))))
 
 
 def _assign_pairwise_letters_greedy(sorted_groups, sig_pairs):
@@ -108,12 +193,13 @@ def _assign_pairwise_letters(sorted_groups, sig_pairs):
     return {sorted_groups[idx]: (letters[idx] if letters[idx] else "a") for idx in range(n)}
 
 
-def assign_tukey_letters(sorted_treats, sorted_means, hsd_val):
+def assign_tukey_letters(sorted_treats, sorted_means, hsd_val, uppercase=False):
     n = len(sorted_treats)
     if n == 0:
         return {}
     if hsd_val < 0 or not math.isfinite(hsd_val):
-        return {t: "a" for t in sorted_treats}
+        base = {t: "a" for t in sorted_treats}
+        return {k: v.upper() for k, v in base.items()} if uppercase else base
 
     eff_hsd = max(1e-12, float(hsd_val))
     sig_pairs = set()
@@ -121,7 +207,39 @@ def assign_tukey_letters(sorted_treats, sorted_means, hsd_val):
         for j in range(i + 1, n):
             if abs(sorted_means[i] - sorted_means[j]) > eff_hsd:
                 sig_pairs.add((sorted_treats[i], sorted_treats[j]))
-    return _assign_pairwise_letters(sorted_treats, sig_pairs)
+    res = _assign_pairwise_letters(sorted_treats, sig_pairs)
+    return {k: v.upper() for k, v in res.items()} if uppercase else res
+
+
+def assign_tukey_kramer_letters(sorted_treats, means_dict, ns_dict, ms_err, df_err, alpha=0.05, uppercase=False):
+    """Agrupamento exato de Tukey-Kramer (suporta n_i != n_j e df_err fracionário de Satterthwaite)."""
+    n = len(sorted_treats)
+    if n == 0:
+        return {}, 0.0
+    if n == 1:
+        ch = "A" if uppercase else "a"
+        return {sorted_treats[0]: ch}, 0.0
+
+    q_crit = get_tukey_q_crit(n, df_err, alpha=alpha)
+    ms_pos = max(0.0, float(ms_err))
+    inv_r = sum(1.0 / max(1, int(ns_dict.get(t, 1))) for t in sorted_treats)
+    r_harm = float(n) / inv_r if inv_r > 0 else 1.0
+    hsd_summary = q_crit * math.sqrt(ms_pos / max(1e-9, r_harm))
+
+    sig_pairs = set()
+    for i in range(n):
+        ti = sorted_treats[i]
+        ni = max(1, int(ns_dict.get(ti, 1)))
+        for j in range(i + 1, n):
+            tj = sorted_treats[j]
+            nj = max(1, int(ns_dict.get(tj, 1)))
+            hsd_ij = max(1e-12, q_crit * math.sqrt(ms_pos * 0.5 * ((1.0 / ni) + (1.0 / nj))))
+            if abs(float(means_dict[ti]) - float(means_dict[tj])) > hsd_ij:
+                sig_pairs.add((ti, tj))
+    res = _assign_pairwise_letters(sorted_treats, sig_pairs)
+    if uppercase:
+        res = {k: v.upper() for k, v in res.items()}
+    return res, float(hsd_summary)
 
 
 def _fit_two_way_type2_ols(clean, treats, blocks):
@@ -166,7 +284,7 @@ def _fit_two_way_type2_ols(clean, treats, blocks):
     return df_treat, ss_treat, df_block, ss_block, df_err, ss_err, res_f.tolist()
 
 
-def run_anova_and_tukey(records, resp_col, treat_col, block_col, design_mode):
+def run_anova_and_tukey(records, resp_col, treat_col, block_col, design_mode, alpha=0.05):
     clean = []
     for r in records:
         y = r.get(resp_col)
@@ -224,7 +342,6 @@ def run_anova_and_tukey(records, resp_col, treat_col, block_col, design_mode):
         else:
             df_treat, ss_treat, df_block, ss_block, df_err, ss_err, residuals = _fit_two_way_type2_ols(clean, treats, blocks)
         if df_err < 1:
-            # Sem graus de liberdade para o resíduo em DBC (ex.: apenas 1 repetição sem erro): recua para DIC se possível
             use_dbc = False
 
     if not use_dbc:
@@ -249,35 +366,33 @@ def run_anova_and_tukey(records, resp_col, treat_col, block_col, design_mode):
         f_treat = 0.0 if ms_treat <= 1e-12 else 9999.0
         f_block = 0.0 if (df_block == 0 or ms_block <= 1e-12) else 9999.0
 
-    p_treat = 1.0 if f_treat <= 0.0 else 0.0
-    p_block = 1.0 if f_block <= 0.0 else 0.0
-    shapiro_w, shapiro_p = 1.0, 1.0
-    if HAS_SCIPY_STATS:
-        try:
-            if ms_err > 1e-12:
-                p_treat = float(1.0 - sp_stats.f.cdf(f_treat, df_treat, df_err))
-                if df_block > 0:
-                    p_block = float(1.0 - sp_stats.f.cdf(f_block, df_block, df_err))
-            if 3 <= len(residuals) <= 5000 and float(np.std(residuals)) > 1e-12:
-                sw_res = sp_stats.shapiro(residuals)
-                shapiro_w = float(sw_res[0])
-                shapiro_p = float(sw_res[1])
-        except Exception:
-            pass
+    p_treat = _f_sf_safe(f_treat, df_treat, df_err) if ms_err > 1e-12 else (1.0 if f_treat <= 0.0 else 0.0)
+    p_block = (_f_sf_safe(f_block, df_block, df_err) if ms_err > 1e-12 else (1.0 if f_block <= 0.0 else 0.0)) if df_block > 0 else 1.0
+
+    shapiro_w, shapiro_p, bart_s, bart_p, lev_s, lev_p = _compute_assumptions(
+        residuals, [t_groups[t] for t in treats]
+    )
 
     cv_exp = (math.sqrt(max(0.0, ms_err)) / abs(grand_mean)) * 100.0 if abs(grand_mean) > 1e-9 else 0.0
-    inv_r = sum(1.0 / max(1, n_i) for n_i in t_ns.values())
-    r_harm = float(k) / inv_r if inv_r > 0 else 1.0
-    q_crit = get_tukey_q_crit(k, df_err)
-    hsd_val = q_crit * math.sqrt(max(0.0, ms_err) / r_harm)
-
     sorted_t = sorted(treats, key=lambda t: t_means[t], reverse=True)
-    sorted_m = [t_means[t] for t in sorted_t]
-    t_letters = assign_tukey_letters(sorted_t, sorted_m, hsd_val)
+    t_letters, hsd_val = assign_tukey_kramer_letters(
+        sorted_t, t_means, t_ns, ms_err, df_err, alpha=alpha, uppercase=False
+    )
+
+    anova_table = [
+        {"source": "Tratamentos", "df": int(df_treat), "ss": float(ss_treat), "ms": float(ms_treat), "f": float(f_treat), "p": float(p_treat), "sig": _sig_code(p_treat)},
+    ]
+    if df_block > 0:
+        anova_table.append(
+            {"source": "Blocos", "df": int(df_block), "ss": float(ss_block), "ms": float(ms_block), "f": float(f_block), "p": float(p_block), "sig": _sig_code(p_block)}
+        )
+    anova_table.append({"source": "Resíduo (Erro)", "df": int(df_err), "ss": float(ss_err), "ms": float(ms_err), "f": None, "p": None, "sig": ""})
+    anova_table.append({"source": "Total", "df": int(df_total), "ss": float(ss_total), "ms": None, "f": None, "p": None, "sig": ""})
 
     return {
         "variable": resp_col,
         "design": "DBC" if use_dbc else "DIC",
+        "alpha": float(alpha),
         "N": N,
         "k": k,
         "b_cnt": b_cnt,
@@ -298,9 +413,15 @@ def run_anova_and_tukey(records, resp_col, treat_col, block_col, design_mode):
         "ms_err": ms_err,
         "df_total": df_total,
         "ss_total": ss_total,
+        "anova_table": anova_table,
         "shapiro_w": shapiro_w,
         "shapiro_p": shapiro_p,
+        "bartlett_stat": bart_s,
+        "bartlett_p": bart_p,
+        "levene_stat": lev_s,
+        "levene_p": lev_p,
         "hsd_5pct": hsd_val,
+        "hsd_alpha": hsd_val,
         "sorted_treats": sorted_t,
         "means": t_means,
         "sds": t_sds,
@@ -308,6 +429,737 @@ def run_anova_and_tukey(records, resp_col, treat_col, block_col, design_mode):
         "letters": t_letters,
         "groups": t_groups,
     }
+
+
+def _dummy_matrix(values, levels):
+    lvl_idx = {lv: i for i, lv in enumerate(levels)}
+    mat = np.zeros((len(values), max(0, len(levels) - 1)), dtype=np.float64)
+    for r_i, v in enumerate(values):
+        ci = lvl_idx.get(v, 0)
+        if ci > 0:
+            mat[r_i, ci - 1] = 1.0
+    return mat
+
+
+def _ols_ss_res(X, y):
+    beta, _, rank, _ = np.linalg.lstsq(X, y, rcond=None)
+    res = y - (X @ beta)
+    return max(0.0, float(np.sum(res ** 2))), int(rank), res
+
+
+def run_latin_square_anova(records, resp_col, treat_col, row_col="Linha", col_col="Coluna", alpha=0.05):
+    """ANOVA e Tukey-Kramer para Delineamento em Quadrado Latino (DQL: Tratamento + Linha + Coluna)."""
+    clean = []
+    for r in records:
+        y = r.get(resp_col)
+        t = r.get(treat_col)
+        rw = r.get(row_col)
+        cl = r.get(col_col)
+        if y is None or t is None or rw is None or cl is None:
+            continue
+        ts, rws, cls = str(t).strip(), str(rw).strip(), str(cl).strip()
+        if not ts or not rws or not cls:
+            continue
+        try:
+            yv = float(y)
+            if math.isfinite(yv):
+                clean.append((ts, rws, cls, yv))
+        except Exception:
+            pass
+
+    if len(clean) < 6:
+        return None
+
+    treats = sorted({c[0] for c in clean})
+    rows_lv = sorted({c[1] for c in clean})
+    cols_lv = sorted({c[2] for c in clean})
+    k, nr, nc, N = len(treats), len(rows_lv), len(cols_lv), len(clean)
+    if k < 2 or nr < 2 or nc < 2:
+        return None
+
+    y = np.array([c[3] for c in clean], dtype=np.float64)
+    grand_mean = float(np.mean(y))
+    ss_total = float(np.sum((y - grand_mean) ** 2))
+    df_total = N - 1
+
+    t_groups = {t: [] for t in treats}
+    r_groups = {rv: [] for rv in rows_lv}
+    c_groups = {cv: [] for cv in cols_lv}
+    for ts, rws, cls, yv in clean:
+        t_groups[ts].append(yv)
+        r_groups[rws].append(yv)
+        c_groups[cls].append(yv)
+
+    t_means = {t: float(np.mean(v)) for t, v in t_groups.items()}
+    t_sds = {t: (float(np.std(v, ddof=1)) if len(v) > 1 else 0.0) for t, v in t_groups.items()}
+    t_ns = {t: len(v) for t, v in t_groups.items()}
+
+    is_balanced_dql = (
+        k == nr == nc
+        and N == k * k
+        and all(len(v) == k for v in t_groups.values())
+        and all(len(v) == k for v in r_groups.values())
+        and all(len(v) == k for v in c_groups.values())
+    )
+
+    if is_balanced_dql:
+        df_treat = k - 1
+        df_row = nr - 1
+        df_col = nc - 1
+        ss_treat = sum(len(v) * ((t_means[t] - grand_mean) ** 2) for t, v in t_groups.items())
+        r_means = {rv: float(np.mean(v)) for rv, v in r_groups.items()}
+        c_means = {cv: float(np.mean(v)) for cv, v in c_groups.items()}
+        ss_row = sum(len(v) * ((r_means[rv] - grand_mean) ** 2) for rv, v in r_groups.items())
+        ss_col = sum(len(v) * ((c_means[cv] - grand_mean) ** 2) for cv, v in c_groups.items())
+        ss_err = max(0.0, ss_total - ss_treat - ss_row - ss_col)
+        df_err = df_total - df_treat - df_row - df_col
+        residuals = [yv - t_means[ts] - r_means[rws] - c_means[cls] + 2.0 * grand_mean for ts, rws, cls, yv in clean]
+    else:
+        ones = np.ones((N, 1), dtype=np.float64)
+        Xt = _dummy_matrix([c[0] for c in clean], treats)
+        Xr = _dummy_matrix([c[1] for c in clean], rows_lv)
+        Xc = _dummy_matrix([c[2] for c in clean], cols_lv)
+        X_full = np.hstack([ones, Xt, Xr, Xc])
+        ss_err, rank_f, res_arr = _ols_ss_res(X_full, y)
+        df_err = N - rank_f
+        ss_nt, rank_nt, _ = _ols_ss_res(np.hstack([ones, Xr, Xc]), y)
+        ss_nr, rank_nr, _ = _ols_ss_res(np.hstack([ones, Xt, Xc]), y)
+        ss_nc, rank_nc, _ = _ols_ss_res(np.hstack([ones, Xt, Xr]), y)
+        ss_treat = max(0.0, ss_nt - ss_err)
+        ss_row = max(0.0, ss_nr - ss_err)
+        ss_col = max(0.0, ss_nc - ss_err)
+        df_treat = max(1, rank_f - rank_nt)
+        df_row = max(1, rank_f - rank_nr)
+        df_col = max(1, rank_f - rank_nc)
+        residuals = res_arr.tolist()
+
+    if df_err < 1:
+        return None
+
+    ms_treat = ss_treat / float(df_treat)
+    ms_row = ss_row / float(df_row)
+    ms_col = ss_col / float(df_col)
+    ms_err = ss_err / float(df_err)
+
+    if ms_err > 1e-12:
+        f_treat, f_row, f_col = ms_treat / ms_err, ms_row / ms_err, ms_col / ms_err
+        p_treat = _f_sf_safe(f_treat, df_treat, df_err)
+        p_row = _f_sf_safe(f_row, df_row, df_err)
+        p_col = _f_sf_safe(f_col, df_col, df_err)
+    else:
+        f_treat = 0.0 if ms_treat <= 1e-12 else 9999.0
+        f_row = 0.0 if ms_row <= 1e-12 else 9999.0
+        f_col = 0.0 if ms_col <= 1e-12 else 9999.0
+        p_treat = 1.0 if f_treat <= 0.0 else 0.0
+        p_row = 1.0 if f_row <= 0.0 else 0.0
+        p_col = 1.0 if f_col <= 0.0 else 0.0
+
+    shapiro_w, shapiro_p, bart_s, bart_p, lev_s, lev_p = _compute_assumptions(
+        residuals, [t_groups[t] for t in treats]
+    )
+    cv_exp = (math.sqrt(max(0.0, ms_err)) / abs(grand_mean)) * 100.0 if abs(grand_mean) > 1e-9 else 0.0
+    sorted_t = sorted(treats, key=lambda t: t_means[t], reverse=True)
+    t_letters, hsd_val = assign_tukey_kramer_letters(
+        sorted_t, t_means, t_ns, ms_err, df_err, alpha=alpha, uppercase=False
+    )
+
+    anova_table = [
+        {"source": "Tratamentos", "df": int(df_treat), "ss": float(ss_treat), "ms": float(ms_treat), "f": float(f_treat), "p": float(p_treat), "sig": _sig_code(p_treat)},
+        {"source": "Linhas", "df": int(df_row), "ss": float(ss_row), "ms": float(ms_row), "f": float(f_row), "p": float(p_row), "sig": _sig_code(p_row)},
+        {"source": "Colunas", "df": int(df_col), "ss": float(ss_col), "ms": float(ms_col), "f": float(f_col), "p": float(p_col), "sig": _sig_code(p_col)},
+        {"source": "Resíduo (Erro)", "df": int(df_err), "ss": float(ss_err), "ms": float(ms_err), "f": None, "p": None, "sig": ""},
+        {"source": "Total", "df": int(df_total), "ss": float(ss_total), "ms": None, "f": None, "p": None, "sig": ""},
+    ]
+
+    return {
+        "variable": resp_col,
+        "design": "DQL",
+        "alpha": float(alpha),
+        "N": N,
+        "k": k,
+        "b_cnt": nr,
+        "grand_mean": grand_mean,
+        "cv_pct": cv_exp,
+        "df_treat": df_treat, "ss_treat": ss_treat, "ms_treat": ms_treat, "f_treat": f_treat, "p_treat": p_treat,
+        "df_row": df_row, "ss_row": ss_row, "ms_row": ms_row, "f_row": f_row, "p_row": p_row,
+        "df_col": df_col, "ss_col": ss_col, "ms_col": ms_col, "f_col": f_col, "p_col": p_col,
+        "df_block": 0, "ss_block": 0.0, "ms_block": 0.0, "f_block": 0.0, "p_block": 1.0,
+        "df_err": df_err, "ss_err": ss_err, "ms_err": ms_err,
+        "df_total": df_total, "ss_total": ss_total,
+        "anova_table": anova_table,
+        "shapiro_w": shapiro_w, "shapiro_p": shapiro_p,
+        "bartlett_stat": bart_s, "bartlett_p": bart_p,
+        "levene_stat": lev_s, "levene_p": lev_p,
+        "hsd_5pct": hsd_val, "hsd_alpha": hsd_val,
+        "sorted_treats": sorted_t,
+        "means": t_means, "sds": t_sds, "ns": t_ns,
+        "letters": t_letters, "groups": t_groups,
+    }
+
+
+def _build_two_factor_posthoc(
+    levels_a,
+    levels_b,
+    cell_groups,
+    a_groups,
+    b_groups,
+    p_ab,
+    ms_err_a,
+    df_err_a,
+    ms_err_b,
+    df_err_b,
+    alpha=0.05,
+    use_satterthwaite=False,
+):
+    """Calcula efeitos marginais e, quando interação A x B é significativa, desdobramento completo
+    (minúsculas comparam A dentro de B_j; MAIÚSCULAS comparam B dentro de A_i)."""
+    a_means = {lv: float(np.mean(v)) for lv, v in a_groups.items()}
+    a_sds = {lv: (float(np.std(v, ddof=1)) if len(v) > 1 else 0.0) for lv, v in a_groups.items()}
+    a_ns = {lv: len(v) for lv, v in a_groups.items()}
+    a_sorted = sorted(levels_a, key=lambda x: a_means[x], reverse=True)
+    a_letters, hsd_a = assign_tukey_kramer_letters(a_sorted, a_means, a_ns, ms_err_a, df_err_a, alpha=alpha, uppercase=False)
+
+    b_means = {lv: float(np.mean(v)) for lv, v in b_groups.items()}
+    b_sds = {lv: (float(np.std(v, ddof=1)) if len(v) > 1 else 0.0) for lv, v in b_groups.items()}
+    b_ns = {lv: len(v) for lv, v in b_groups.items()}
+    b_sorted = sorted(levels_b, key=lambda x: b_means[x], reverse=True)
+    b_letters, hsd_b = assign_tukey_kramer_letters(b_sorted, b_means, b_ns, ms_err_b, df_err_b, alpha=alpha, uppercase=False)
+
+    marginal_a = {"sorted_levels": a_sorted, "means": a_means, "sds": a_sds, "ns": a_ns, "letters": a_letters, "hsd": hsd_a}
+    marginal_b = {"sorted_levels": b_sorted, "means": b_means, "sds": b_sds, "ns": b_ns, "letters": b_letters, "hsd": hsd_b}
+
+    inter_sig = bool(float(p_ab) < float(alpha))
+    satt_ms = None
+    satt_df = None
+    unfolding = None
+
+    # Erro e GL usados para A dentro de B_j
+    nb = len(levels_b)
+    if use_satterthwaite and nb >= 2:
+        ms_a_in_b = (float(ms_err_a) + (nb - 1) * float(ms_err_b)) / float(nb)
+        num = (float(ms_err_a) + (nb - 1) * float(ms_err_b)) ** 2
+        den = (
+            ((float(ms_err_a) ** 2) / max(1.0, float(df_err_a)))
+            + ((((nb - 1) * float(ms_err_b)) ** 2) / max(1.0, float(df_err_b)))
+        )
+        df_a_in_b = (num / den) if den > 1e-18 else max(1.0, float(df_err_b))
+        satt_ms = float(ms_a_in_b)
+        satt_df = float(df_a_in_b)
+    else:
+        ms_a_in_b = float(ms_err_b)
+        df_a_in_b = float(df_err_b)
+
+    col_letters_map = {}  # (a, b) -> minúscula (A dentro de B_j)
+    row_letters_map = {}  # (a, b) -> MAIÚSCULA (B dentro de A_i)
+
+    if inter_sig:
+        a_within_b = {}
+        for bj in levels_b:
+            sub_m = {ai: float(np.mean(cell_groups[(ai, bj)])) for ai in levels_a if cell_groups.get((ai, bj))}
+            sub_n = {ai: len(cell_groups[(ai, bj)]) for ai in levels_a if cell_groups.get((ai, bj))}
+            sub_all = [y for ai in sub_m for y in cell_groups[(ai, bj)]]
+            g_bj = float(np.mean(sub_all)) if sub_all else 0.0
+            ss_simple = sum(sub_n[ai] * ((sub_m[ai] - g_bj) ** 2) for ai in sub_m)
+            df_simple = max(1, len(sub_m) - 1)
+            ms_simple = ss_simple / float(df_simple)
+            f_simple = (ms_simple / ms_a_in_b) if ms_a_in_b > 1e-12 else 0.0
+            p_simple = _f_sf_safe(f_simple, df_simple, df_a_in_b) if ms_a_in_b > 1e-12 else 1.0
+            s_lv = sorted(sub_m.keys(), key=lambda x: sub_m[x], reverse=True)
+            lets, hsd_s = assign_tukey_kramer_letters(s_lv, sub_m, sub_n, ms_a_in_b, df_a_in_b, alpha=alpha, uppercase=False)
+            for ai, l_c in lets.items():
+                col_letters_map[(ai, bj)] = l_c
+            a_within_b[bj] = {
+                "f": float(f_simple), "p": float(p_simple), "sig": _sig_code(p_simple),
+                "ms_err": float(ms_a_in_b), "df_err": float(df_a_in_b), "hsd": float(hsd_s),
+                "sorted_levels": s_lv, "means": sub_m, "letters": lets,
+            }
+
+        b_within_a = {}
+        for ai in levels_a:
+            sub_m = {bj: float(np.mean(cell_groups[(ai, bj)])) for bj in levels_b if cell_groups.get((ai, bj))}
+            sub_n = {bj: len(cell_groups[(ai, bj)]) for bj in levels_b if cell_groups.get((ai, bj))}
+            sub_all = [y for bj in sub_m for y in cell_groups[(ai, bj)]]
+            g_ai = float(np.mean(sub_all)) if sub_all else 0.0
+            ss_simple = sum(sub_n[bj] * ((sub_m[bj] - g_ai) ** 2) for bj in sub_m)
+            df_simple = max(1, len(sub_m) - 1)
+            ms_simple = ss_simple / float(df_simple)
+            f_simple = (ms_simple / float(ms_err_b)) if float(ms_err_b) > 1e-12 else 0.0
+            p_simple = _f_sf_safe(f_simple, df_simple, float(df_err_b)) if float(ms_err_b) > 1e-12 else 1.0
+            s_lv = sorted(sub_m.keys(), key=lambda x: sub_m[x], reverse=True)
+            lets, hsd_s = assign_tukey_kramer_letters(s_lv, sub_m, sub_n, ms_err_b, df_err_b, alpha=alpha, uppercase=True)
+            for bj, l_r in lets.items():
+                row_letters_map[(ai, bj)] = l_r
+            b_within_a[ai] = {
+                "f": float(f_simple), "p": float(p_simple), "sig": _sig_code(p_simple),
+                "ms_err": float(ms_err_b), "df_err": float(df_err_b), "hsd": float(hsd_s),
+                "sorted_levels": s_lv, "means": sub_m, "letters": lets,
+            }
+
+        unfolding = {"a_within_b": a_within_b, "b_within_a": b_within_a}
+
+    cell_means = {}
+    flat_means = {}
+    flat_sds = {}
+    flat_ns = {}
+    flat_letters = {}
+    flat_groups = {}
+    for ai in levels_a:
+        for bj in levels_b:
+            vals = cell_groups.get((ai, bj), [])
+            if not vals:
+                continue
+            key = f"{ai} | {bj}"
+            mv = float(np.mean(vals))
+            sv = float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
+            nv = len(vals)
+            lc = col_letters_map.get((ai, bj), "")
+            lr = row_letters_map.get((ai, bj), "")
+            comb_let = f"{lc}{lr}".strip() or f"{a_letters.get(ai, '')}/{b_letters.get(bj, '')}"
+            cell_means[key] = {
+                "a": ai, "b": bj, "mean": mv, "sd": sv, "n": nv,
+                "letter_col": lc, "letter_row": lr,
+                "label": f"{mv:.4f} {lc}{lr}".strip() if inter_sig else f"{mv:.4f}",
+            }
+            flat_means[key] = mv
+            flat_sds[key] = sv
+            flat_ns[key] = nv
+            flat_letters[key] = comb_let
+            flat_groups[key] = vals
+
+    sorted_cells = sorted(flat_means.keys(), key=lambda x: flat_means[x], reverse=True)
+    return (
+        marginal_a, marginal_b, cell_means, unfolding, inter_sig,
+        satt_ms, satt_df, sorted_cells, flat_means, flat_sds, flat_ns, flat_letters, flat_groups,
+    )
+
+
+def run_factorial2_anova(records, resp_col, factor_a_col, factor_b_col, block_col=None, design_mode=1, alpha=0.05):
+    """ANOVA e desdobramento automático para Esquema Fatorial Duplo (A x B) em DIC (0) ou DBC (1)."""
+    clean = []
+    for r in records:
+        y = r.get(resp_col)
+        fa = r.get(factor_a_col)
+        fb = r.get(factor_b_col)
+        bl = r.get(block_col) if block_col else "B01"
+        if y is None or fa is None or fb is None:
+            continue
+        fas, fbs = str(fa).strip(), str(fb).strip()
+        bls = str(bl).strip() if bl is not None and str(bl).strip() else "B01"
+        if not fas or not fbs:
+            continue
+        try:
+            yv = float(y)
+            if math.isfinite(yv):
+                clean.append((fas, fbs, bls, yv))
+        except Exception:
+            pass
+
+    if len(clean) < 6:
+        return None
+
+    levels_a = sorted({c[0] for c in clean})
+    levels_b = sorted({c[1] for c in clean})
+    blocks = sorted({c[2] for c in clean})
+    na, nb, nr, N = len(levels_a), len(levels_b), len(blocks), len(clean)
+    if na < 2 or nb < 2:
+        return None
+
+    y = np.array([c[3] for c in clean], dtype=np.float64)
+    grand_mean = float(np.mean(y))
+    ss_total = float(np.sum((y - grand_mean) ** 2))
+    df_total = N - 1
+
+    a_groups = {lv: [] for lv in levels_a}
+    b_groups = {lv: [] for lv in levels_b}
+    bl_groups = {lv: [] for lv in blocks}
+    cell_groups = {}
+    for fas, fbs, bls, yv in clean:
+        a_groups[fas].append(yv)
+        b_groups[fbs].append(yv)
+        bl_groups[bls].append(yv)
+        cell_groups.setdefault((fas, fbs), []).append(yv)
+
+    use_dbc = (int(design_mode) == 1 and nr > 1)
+    cell_sizes = [len(cell_groups.get((ai, bj), [])) for ai in levels_a for bj in levels_b]
+    is_balanced = (
+        all(sz > 0 and sz == cell_sizes[0] for sz in cell_sizes)
+        and (not use_dbc or (cell_sizes[0] == nr and N == na * nb * nr))
+    )
+
+    if is_balanced:
+        r_rep = cell_sizes[0]
+        a_m = {lv: float(np.mean(v)) for lv, v in a_groups.items()}
+        b_m = {lv: float(np.mean(v)) for lv, v in b_groups.items()}
+        bl_m = {lv: float(np.mean(v)) for lv, v in bl_groups.items()}
+        c_m = {k_c: float(np.mean(v)) for k_c, v in cell_groups.items()}
+
+        df_a = na - 1
+        df_b = nb - 1
+        df_ab = (na - 1) * (nb - 1)
+        ss_a = sum(len(v) * ((a_m[lv] - grand_mean) ** 2) for lv, v in a_groups.items())
+        ss_b = sum(len(v) * ((b_m[lv] - grand_mean) ** 2) for lv, v in b_groups.items())
+        ss_cells = sum(len(v) * ((c_m[kc] - grand_mean) ** 2) for kc, v in cell_groups.items())
+        ss_ab = max(0.0, ss_cells - ss_a - ss_b)
+
+        if use_dbc:
+            df_block = nr - 1
+            ss_block = sum(len(v) * ((bl_m[lv] - grand_mean) ** 2) for lv, v in bl_groups.items())
+            ss_err = max(0.0, ss_total - ss_block - ss_cells)
+            df_err = df_total - df_block - (na * nb - 1)
+            residuals = [yv - c_m[(fas, fbs)] - bl_m[bls] + grand_mean for fas, fbs, bls, yv in clean]
+        else:
+            df_block = 0
+            ss_block = 0.0
+            ss_err = max(0.0, ss_total - ss_cells)
+            df_err = df_total - (na * nb - 1)
+            residuals = [yv - c_m[(fas, fbs)] for fas, fbs, _, yv in clean]
+    else:
+        ones = np.ones((N, 1), dtype=np.float64)
+        Xa = _dummy_matrix([c[0] for c in clean], levels_a)
+        Xb = _dummy_matrix([c[1] for c in clean], levels_b)
+        Xab_cols = [Xa[:, i:i + 1] * Xb[:, j:j + 1] for i in range(Xa.shape[1]) for j in range(Xb.shape[1])]
+        Xab = np.hstack(Xab_cols) if Xab_cols else np.zeros((N, 0), dtype=np.float64)
+        Xbl = _dummy_matrix([c[2] for c in clean], blocks) if use_dbc else np.zeros((N, 0), dtype=np.float64)
+
+        X_full = np.hstack([ones, Xbl, Xa, Xb, Xab])
+        ss_err, rank_f, res_arr = _ols_ss_res(X_full, y)
+        df_err = N - rank_f
+        # Tipo II: interação contra modelo completo; efeitos principais contra modelo aditivo
+        X_add = np.hstack([ones, Xbl, Xa, Xb])
+        ss_add, rank_add, _ = _ols_ss_res(X_add, y)
+        ss_ab = max(0.0, ss_add - ss_err)
+        df_ab = max(1, rank_f - rank_add)
+
+        ss_no_a, rank_na, _ = _ols_ss_res(np.hstack([ones, Xbl, Xb]), y)
+        ss_a = max(0.0, ss_no_a - ss_add)
+        df_a = max(1, rank_add - rank_na)
+
+        ss_no_b, rank_nb, _ = _ols_ss_res(np.hstack([ones, Xbl, Xa]), y)
+        ss_b = max(0.0, ss_no_b - ss_add)
+        df_b = max(1, rank_add - rank_nb)
+
+        if use_dbc:
+            ss_no_bl, rank_nbl, _ = _ols_ss_res(np.hstack([ones, Xa, Xb, Xab]), y)
+            ss_block = max(0.0, ss_no_bl - ss_err)
+            df_block = max(1, rank_f - rank_nbl)
+        else:
+            ss_block, df_block = 0.0, 0
+        residuals = res_arr.tolist()
+
+    if df_err < 1:
+        return None
+
+    ms_a = ss_a / float(df_a)
+    ms_b = ss_b / float(df_b)
+    ms_ab = ss_ab / float(df_ab)
+    ms_block = (ss_block / float(df_block)) if df_block > 0 else 0.0
+    ms_err = ss_err / float(df_err)
+
+    if ms_err > 1e-12:
+        f_a, f_b, f_ab = ms_a / ms_err, ms_b / ms_err, ms_ab / ms_err
+        f_block = (ms_block / ms_err) if df_block > 0 else 0.0
+        p_a = _f_sf_safe(f_a, df_a, df_err)
+        p_b = _f_sf_safe(f_b, df_b, df_err)
+        p_ab = _f_sf_safe(f_ab, df_ab, df_err)
+        p_block = _f_sf_safe(f_block, df_block, df_err) if df_block > 0 else 1.0
+    else:
+        f_a = 0.0 if ms_a <= 1e-12 else 9999.0
+        f_b = 0.0 if ms_b <= 1e-12 else 9999.0
+        f_ab = 0.0 if ms_ab <= 1e-12 else 9999.0
+        f_block = 0.0 if (df_block == 0 or ms_block <= 1e-12) else 9999.0
+        p_a = 1.0 if f_a <= 0.0 else 0.0
+        p_b = 1.0 if f_b <= 0.0 else 0.0
+        p_ab = 1.0 if f_ab <= 0.0 else 0.0
+        p_block = 1.0 if f_block <= 0.0 else 0.0
+
+    shapiro_w, shapiro_p, bart_s, bart_p, lev_s, lev_p = _compute_assumptions(
+        residuals, list(cell_groups.values())
+    )
+    cv_exp = (math.sqrt(max(0.0, ms_err)) / abs(grand_mean)) * 100.0 if abs(grand_mean) > 1e-9 else 0.0
+
+    (
+        marginal_a, marginal_b, cell_means, unfolding, inter_sig,
+        _satt_ms, _satt_df, sorted_cells, flat_means, flat_sds, flat_ns, flat_letters, flat_groups,
+    ) = _build_two_factor_posthoc(
+        levels_a, levels_b, cell_groups, a_groups, b_groups,
+        p_ab, ms_err, df_err, ms_err, df_err, alpha=alpha, use_satterthwaite=False,
+    )
+
+    anova_table = []
+    if df_block > 0:
+        anova_table.append({"source": "Blocos", "df": int(df_block), "ss": float(ss_block), "ms": float(ms_block), "f": float(f_block), "p": float(p_block), "sig": _sig_code(p_block)})
+    anova_table.extend([
+        {"source": f"Fator A ({factor_a_col})", "df": int(df_a), "ss": float(ss_a), "ms": float(ms_a), "f": float(f_a), "p": float(p_a), "sig": _sig_code(p_a)},
+        {"source": f"Fator B ({factor_b_col})", "df": int(df_b), "ss": float(ss_b), "ms": float(ms_b), "f": float(f_b), "p": float(p_b), "sig": _sig_code(p_b)},
+        {"source": "Interação A x B", "df": int(df_ab), "ss": float(ss_ab), "ms": float(ms_ab), "f": float(f_ab), "p": float(p_ab), "sig": _sig_code(p_ab)},
+        {"source": "Resíduo (Erro)", "df": int(df_err), "ss": float(ss_err), "ms": float(ms_err), "f": None, "p": None, "sig": ""},
+        {"source": "Total", "df": int(df_total), "ss": float(ss_total), "ms": None, "f": None, "p": None, "sig": ""},
+    ])
+
+    return {
+        "variable": resp_col,
+        "design": "FATORIAL_DBC" if use_dbc else "FATORIAL_DIC",
+        "alpha": float(alpha),
+        "N": N,
+        "k": len(sorted_cells),
+        "b_cnt": nr,
+        "grand_mean": grand_mean,
+        "cv_pct": cv_exp,
+        "factor_a_name": str(factor_a_col),
+        "factor_b_name": str(factor_b_col),
+        "levels_a": levels_a,
+        "levels_b": levels_b,
+        "df_a": df_a, "ss_a": ss_a, "ms_a": ms_a, "f_a": f_a, "p_a": p_a,
+        "df_b": df_b, "ss_b": ss_b, "ms_b": ms_b, "f_b": f_b, "p_b": p_b,
+        "df_ab": df_ab, "ss_ab": ss_ab, "ms_ab": ms_ab, "f_ab": f_ab, "p_ab": p_ab,
+        "df_treat": df_ab, "ss_treat": ss_ab, "ms_treat": ms_ab, "f_treat": f_ab, "p_treat": p_ab,
+        "df_block": df_block, "ss_block": ss_block, "ms_block": ms_block, "f_block": f_block, "p_block": p_block,
+        "df_err": df_err, "ss_err": ss_err, "ms_err": ms_err,
+        "df_total": df_total, "ss_total": ss_total,
+        "interaction_significant": inter_sig,
+        "anova_table": anova_table,
+        "marginal_a": marginal_a,
+        "marginal_b": marginal_b,
+        "cell_means": cell_means,
+        "unfolding": unfolding,
+        "shapiro_w": shapiro_w, "shapiro_p": shapiro_p,
+        "bartlett_stat": bart_s, "bartlett_p": bart_p,
+        "levene_stat": lev_s, "levene_p": lev_p,
+        "hsd_5pct": marginal_a["hsd"], "hsd_alpha": marginal_a["hsd"],
+        "sorted_treats": sorted_cells,
+        "means": flat_means, "sds": flat_sds, "ns": flat_ns,
+        "letters": flat_letters, "groups": flat_groups,
+    }
+
+
+def run_splitplot_anova(records, resp_col, whole_plot_col, subplot_col, block_col, design_mode=1, alpha=0.05):
+    """ANOVA de Parcelas Subdivididas (Split-Plot) em DIC (0) ou DBC (1) com Erro A, Erro B e Satterthwaite (1946)."""
+    clean = []
+    for r in records:
+        y = r.get(resp_col)
+        fa = r.get(whole_plot_col)
+        fb = r.get(subplot_col)
+        bl = r.get(block_col) if block_col else None
+        if y is None or fa is None or fb is None or bl is None:
+            continue
+        fas, fbs, bls = str(fa).strip(), str(fb).strip(), str(bl).strip()
+        if not fas or not fbs or not bls:
+            continue
+        try:
+            yv = float(y)
+            if math.isfinite(yv):
+                clean.append((fas, fbs, bls, yv))
+        except Exception:
+            pass
+
+    if len(clean) < 8:
+        return None
+
+    levels_a = sorted({c[0] for c in clean})
+    levels_b = sorted({c[1] for c in clean})
+    blocks = sorted({c[2] for c in clean})
+    na, nb, nr, N = len(levels_a), len(levels_b), len(blocks), len(clean)
+    if na < 2 or nb < 2 or nr < 2:
+        return None
+
+    y = np.array([c[3] for c in clean], dtype=np.float64)
+    grand_mean = float(np.mean(y))
+    ss_total = float(np.sum((y - grand_mean) ** 2))
+    df_total = N - 1
+
+    a_groups = {lv: [] for lv in levels_a}
+    b_groups = {lv: [] for lv in levels_b}
+    bl_groups = {lv: [] for lv in blocks}
+    wp_groups = {}   # (a, block) -> parcela principal
+    cell_groups = {} # (a, b) -> subparcelas
+    for fas, fbs, bls, yv in clean:
+        a_groups[fas].append(yv)
+        b_groups[fbs].append(yv)
+        bl_groups[bls].append(yv)
+        wp_groups.setdefault((fas, bls), []).append(yv)
+        cell_groups.setdefault((fas, fbs), []).append(yv)
+
+    use_dbc = (int(design_mode) == 1)
+    a_m = {lv: float(np.mean(v)) for lv, v in a_groups.items()}
+    b_m = {lv: float(np.mean(v)) for lv, v in b_groups.items()}
+    bl_m = {lv: float(np.mean(v)) for lv, v in bl_groups.items()}
+    wp_m = {k_w: float(np.mean(v)) for k_w, v in wp_groups.items()}
+    c_m = {k_c: float(np.mean(v)) for k_c, v in cell_groups.items()}
+
+    ss_wp_total = sum(len(v) * ((wp_m[kw] - grand_mean) ** 2) for kw, v in wp_groups.items())
+    df_wp_total = len(wp_groups) - 1
+
+    df_a = na - 1
+    ss_a = sum(len(v) * ((a_m[lv] - grand_mean) ** 2) for lv, v in a_groups.items())
+    if use_dbc:
+        df_block = nr - 1
+        ss_block = sum(len(v) * ((bl_m[lv] - grand_mean) ** 2) for lv, v in bl_groups.items())
+        ss_err_a = max(0.0, ss_wp_total - ss_a - ss_block)
+        df_err_a = df_wp_total - df_a - df_block
+    else:
+        df_block = 0
+        ss_block = 0.0
+        ss_err_a = max(0.0, ss_wp_total - ss_a)
+        df_err_a = df_wp_total - df_a
+
+    df_b = nb - 1
+    ss_b = sum(len(v) * ((b_m[lv] - grand_mean) ** 2) for lv, v in b_groups.items())
+    ss_cells = sum(len(v) * ((c_m[kc] - grand_mean) ** 2) for kc, v in cell_groups.items())
+    ss_ab = max(0.0, ss_cells - ss_a - ss_b)
+    df_ab = (na - 1) * (nb - 1)
+
+    ss_err_b = max(0.0, ss_total - ss_wp_total - ss_b - ss_ab)
+    df_err_b = df_total - df_wp_total - df_b - df_ab
+
+    if df_err_a < 1 or df_err_b < 1:
+        return None
+
+    ms_a = ss_a / float(df_a)
+    ms_block = (ss_block / float(df_block)) if df_block > 0 else 0.0
+    ms_err_a = ss_err_a / float(df_err_a)
+    ms_b = ss_b / float(df_b)
+    ms_ab = ss_ab / float(df_ab)
+    ms_err_b = ss_err_b / float(df_err_b)
+
+    if ms_err_a > 1e-12:
+        f_a = ms_a / ms_err_a
+        p_a = _f_sf_safe(f_a, df_a, df_err_a)
+        f_block = (ms_block / ms_err_a) if df_block > 0 else 0.0
+        p_block = _f_sf_safe(f_block, df_block, df_err_a) if df_block > 0 else 1.0
+    else:
+        f_a = 0.0 if ms_a <= 1e-12 else 9999.0
+        p_a = 1.0 if f_a <= 0.0 else 0.0
+        f_block = 0.0 if (df_block == 0 or ms_block <= 1e-12) else 9999.0
+        p_block = 1.0 if f_block <= 0.0 else 0.0
+
+    if ms_err_b > 1e-12:
+        f_b = ms_b / ms_err_b
+        f_ab = ms_ab / ms_err_b
+        p_b = _f_sf_safe(f_b, df_b, df_err_b)
+        p_ab = _f_sf_safe(f_ab, df_ab, df_err_b)
+    else:
+        f_b = 0.0 if ms_b <= 1e-12 else 9999.0
+        f_ab = 0.0 if ms_ab <= 1e-12 else 9999.0
+        p_b = 1.0 if f_b <= 0.0 else 0.0
+        p_ab = 1.0 if f_ab <= 0.0 else 0.0
+
+    residuals_b = [yv - wp_m[(fas, bls)] - c_m[(fas, fbs)] + a_m[fas] for fas, fbs, bls, yv in clean]
+    shapiro_w, shapiro_p, bart_s, bart_p, lev_s, lev_p = _compute_assumptions(
+        residuals_b, list(cell_groups.values())
+    )
+
+    cv_a = (math.sqrt(max(0.0, ms_err_a)) / abs(grand_mean)) * 100.0 if abs(grand_mean) > 1e-9 else 0.0
+    cv_b = (math.sqrt(max(0.0, ms_err_b)) / abs(grand_mean)) * 100.0 if abs(grand_mean) > 1e-9 else 0.0
+
+    (
+        marginal_a, marginal_b, cell_means, unfolding, inter_sig,
+        satt_ms, satt_df, sorted_cells, flat_means, flat_sds, flat_ns, flat_letters, flat_groups,
+    ) = _build_two_factor_posthoc(
+        levels_a, levels_b, cell_groups, a_groups, b_groups,
+        p_ab, ms_err_a, df_err_a, ms_err_b, df_err_b, alpha=alpha, use_satterthwaite=True,
+    )
+
+    anova_table = []
+    if df_block > 0:
+        anova_table.append({"source": "Blocos", "df": int(df_block), "ss": float(ss_block), "ms": float(ms_block), "f": float(f_block), "p": float(p_block), "sig": _sig_code(p_block)})
+    anova_table.extend([
+        {"source": f"Parcela — Fator A ({whole_plot_col})", "df": int(df_a), "ss": float(ss_a), "ms": float(ms_a), "f": float(f_a), "p": float(p_a), "sig": _sig_code(p_a)},
+        {"source": "Erro A (Parcela)", "df": int(df_err_a), "ss": float(ss_err_a), "ms": float(ms_err_a), "f": None, "p": None, "sig": ""},
+        {"source": f"Subparcela — Fator B ({subplot_col})", "df": int(df_b), "ss": float(ss_b), "ms": float(ms_b), "f": float(f_b), "p": float(p_b), "sig": _sig_code(p_b)},
+        {"source": "Interação A x B", "df": int(df_ab), "ss": float(ss_ab), "ms": float(ms_ab), "f": float(f_ab), "p": float(p_ab), "sig": _sig_code(p_ab)},
+        {"source": "Erro B (Subparcela)", "df": int(df_err_b), "ss": float(ss_err_b), "ms": float(ms_err_b), "f": None, "p": None, "sig": ""},
+        {"source": "Total", "df": int(df_total), "ss": float(ss_total), "ms": None, "f": None, "p": None, "sig": ""},
+    ])
+
+    return {
+        "variable": resp_col,
+        "design": "SPLITPLOT_DBC" if use_dbc else "SPLITPLOT_DIC",
+        "alpha": float(alpha),
+        "N": N,
+        "k": len(sorted_cells),
+        "b_cnt": nr,
+        "grand_mean": grand_mean,
+        "cv_pct": cv_b,
+        "cv_a_pct": cv_a,
+        "cv_b_pct": cv_b,
+        "factor_a_name": str(whole_plot_col),
+        "factor_b_name": str(subplot_col),
+        "levels_a": levels_a,
+        "levels_b": levels_b,
+        "df_a": df_a, "ss_a": ss_a, "ms_a": ms_a, "f_a": f_a, "p_a": p_a,
+        "df_err_a": df_err_a, "ss_err_a": ss_err_a, "ms_err_a": ms_err_a,
+        "df_b": df_b, "ss_b": ss_b, "ms_b": ms_b, "f_b": f_b, "p_b": p_b,
+        "df_ab": df_ab, "ss_ab": ss_ab, "ms_ab": ms_ab, "f_ab": f_ab, "p_ab": p_ab,
+        "df_err_b": df_err_b, "ss_err_b": ss_err_b, "ms_err_b": ms_err_b,
+        "df_treat": df_ab, "ss_treat": ss_ab, "ms_treat": ms_ab, "f_treat": f_ab, "p_treat": p_ab,
+        "df_block": df_block, "ss_block": ss_block, "ms_block": ms_block, "f_block": f_block, "p_block": p_block,
+        "df_err": df_err_b, "ss_err": ss_err_b, "ms_err": ms_err_b,
+        "df_total": df_total, "ss_total": ss_total,
+        "satterthwaite_ms": satt_ms,
+        "satterthwaite_df": satt_df,
+        "interaction_significant": inter_sig,
+        "anova_table": anova_table,
+        "marginal_a": marginal_a,
+        "marginal_b": marginal_b,
+        "cell_means": cell_means,
+        "unfolding": unfolding,
+        "shapiro_w": shapiro_w, "shapiro_p": shapiro_p,
+        "bartlett_stat": bart_s, "bartlett_p": bart_p,
+        "levene_stat": lev_s, "levene_p": lev_p,
+        "hsd_5pct": marginal_a["hsd"], "hsd_alpha": marginal_a["hsd"],
+        "sorted_treats": sorted_cells,
+        "means": flat_means, "sds": flat_sds, "ns": flat_ns,
+        "letters": flat_letters, "groups": flat_groups,
+    }
+
+
+def build_expdes_r_commands(
+    design_code,
+    target_vars,
+    csv_cols,
+    f_treat="Tratamento",
+    f_block="Bloco",
+    f_row="Linha",
+    f_col="Coluna",
+    f_a="Fator_A",
+    f_b="Fator_B",
+    alpha=0.05,
+    r_quote_fn=None,
+):
+    """Gera linhas de comando R (ExpDes.pt) para DIC, DBC, DQL, Fatorial Duplo e Parcelas Subdivididas."""
+    q = r_quote_fn if callable(r_quote_fn) else (lambda s: f"`{str(s).replace('`', '')}`")
+    sig_str = f"sigT={float(alpha):.2f}, sigF={float(alpha):.2f}"
+    lines = []
+    qt = q(f_treat)
+    qb = q(f_block if (f_block and f_block in csv_cols) else ("Linha" if "Linha" in csv_cols else f_block))
+    qr = q(f_row if (f_row and f_row in csv_cols) else "Linha")
+    qc = q(f_col if (f_col and f_col in csv_cols) else "Coluna")
+    qa = q(f_a if (f_a and f_a in csv_cols) else f_treat)
+    qfb = q(f_b if (f_b and f_b in csv_cols) else f_treat)
+
+    d = int(design_code)
+    for tv in target_vars:
+        if tv not in csv_cols:
+            continue
+        qv = q(tv)
+        if d == 0:
+            lines.append(f'dic(dados${qt}, dados${qv}, quali=TRUE, mcomp="tukey", {sig_str})')
+        elif d == 1:
+            lines.append(f'dbc(dados${qt}, dados${qb}, dados${qv}, quali=TRUE, mcomp="tukey", {sig_str})')
+        elif d == 2:
+            lines.append(f'dql(dados${qt}, dados${qr}, dados${qc}, dados${qv}, quali=TRUE, mcomp="tukey", {sig_str})')
+        elif d == 3:
+            lines.append(f'fat2.dic(dados${qa}, dados${qfb}, dados${qv}, quali=c(TRUE, TRUE), mcomp="tukey", {sig_str})')
+        elif d == 4:
+            lines.append(f'fat2.dbc(dados${qa}, dados${qfb}, dados${qb}, dados${qv}, quali=c(TRUE, TRUE), mcomp="tukey", {sig_str})')
+        elif d == 5:
+            lines.append(f'psub2.dic(dados${qa}, dados${qfb}, dados${qb}, dados${qv}, quali=c(TRUE, TRUE), mcomp="tukey", {sig_str})')
+        elif d == 6:
+            lines.append(f'psub2.dbc(dados${qa}, dados${qfb}, dados${qb}, dados${qv}, quali=c(TRUE, TRUE), mcomp="tukey", {sig_str})')
+        else:
+            lines.append(f'# Ajuste o delineamento desejado no ExpDes.pt para a variavel {tv}:')
+            lines.append(f'# dbc(dados${qt}, dados${qb}, dados${qv}, quali=TRUE, mcomp="tukey", {sig_str})')
+    return lines
 
 
 def _normal_cdf(z):
@@ -641,7 +1493,17 @@ def run_between_fields_analysis(records, resp_col, field_col):
         g1, g2 = sorted_g[0], sorted_g[1]
         t_st, df_w, p_t, ci_lo, ci_hi = _welch_t_test(valid_groups[g1], valid_groups[g2])
         u_st, p_u = _mann_whitney_u(valid_groups[g1], valid_groups[g2])
-        if p_u < 0.05 or p_t < 0.05:
+        # Escolha guiada por Shapiro-Wilk (sem inflar Erro Tipo I via min(p_t, p_u))
+        use_param = False
+        if HAS_SCIPY_STATS and len(valid_groups[g1]) >= 3 and len(valid_groups[g2]) >= 3:
+            try:
+                p_sw1 = float(sp_stats.shapiro(valid_groups[g1])[1]) if np.std(valid_groups[g1]) > 1e-12 else 1.0
+                p_sw2 = float(sp_stats.shapiro(valid_groups[g2])[1]) if np.std(valid_groups[g2]) > 1e-12 else 1.0
+                use_param = (p_sw1 >= 0.05) and (p_sw2 >= 0.05)
+            except Exception:
+                use_param = False
+        chosen_p = p_t if use_param else p_u
+        if chosen_p < 0.05:
             sig_pairs.add((g1, g2))
         pairwise_rows.append({
             "pair": f"{g1} vs {g2}",
@@ -650,16 +1512,18 @@ def run_between_fields_analysis(records, resp_col, field_col):
             "diff_mean": stats_per_group[g1]["mean"] - stats_per_group[g2]["mean"],
             "diff_median": stats_per_group[g1]["median"] - stats_per_group[g2]["median"],
             "stat_label": f"t={t_st:.3f} | U={u_st:.1f}",
-            "p_raw": p_u,
-            "p_adj": p_u,
+            "p_raw": chosen_p,
+            "p_adj": chosen_p,
             "p_welch": p_t,
+            "p_mann_whitney": p_u,
             "ci_95": f"[{ci_lo:.4f}; {ci_hi:.4f}]",
         })
-        test_name = "Teste t (Welch) & Mann-Whitney"
-        if p_t <= p_u:
+        if use_param:
+            test_name = "Teste t (Welch) [Shapiro OK] & Mann-Whitney"
             global_stat = abs(t_st)
             global_p = p_t
         else:
+            test_name = "Mann-Whitney U (Não-Paramétrico) & Welch"
             global_stat = u_st
             global_p = p_u
         letters = _assign_pairwise_letters(sorted_g, sig_pairs)
@@ -972,7 +1836,15 @@ def run_time_series_analysis(
                     ga.append(va)
                     gb.append(vb)
             _, pt_ij, _, pw_ij, _ = _paired_tests(ga, gb)
-            all_date_raw_pairs.append((date_labels[i], date_labels[j], min(pt_ij, pw_ij)))
+            use_param_d = False
+            if HAS_SCIPY_STATS and len(ga) >= 3:
+                diffs_ij = np.asarray(gb, dtype=np.float64) - np.asarray(ga, dtype=np.float64)
+                try:
+                    p_swd = float(sp_stats.shapiro(diffs_ij)[1]) if float(np.std(diffs_ij)) > 1e-12 else 1.0
+                    use_param_d = (p_swd >= 0.05)
+                except Exception:
+                    use_param_d = False
+            all_date_raw_pairs.append((date_labels[i], date_labels[j], pt_ij if use_param_d else pw_ij))
 
     all_date_raw_pairs.sort(key=lambda it: it[2])
     m_dt_tests = len(all_date_raw_pairs)
@@ -995,7 +1867,7 @@ def run_time_series_analysis(
     f_stat, f_df, f_p = _friedman_test(mat_rows) if len(date_codes) >= 3 else (0.0, 1, 1.0)
     if len(date_codes) == 2 and step_comparisons:
         f_stat = abs(step_comparisons[0]["t_stat"])
-        f_p = min(step_comparisons[0]["p_t"], step_comparisons[0]["p_w"])
+        f_p = all_date_raw_pairs[0][2] if all_date_raw_pairs else step_comparisons[0]["p_t"]
 
     treats_present = [um["treat"] for um in unit_metrics if um.get("treat")]
     treat_ts_summary = []

@@ -2,6 +2,7 @@
 import os
 from qgis.core import QgsProcessingProvider
 from qgis.PyQt.QtGui import QIcon
+from .core.version import PLUGIN_TITLE
 from .processing.algorithms import (
     GemapFieldShape4PtsAlgorithm,
     GemapFieldShapeDimsAlgorithm,
@@ -36,7 +37,7 @@ class GemapSR1Provider(QgsProcessingProvider):
         return "GEMAP SR1 (Parcelas, Indices & Estatistica)"
 
     def longName(self):
-        return "GEMAP SR1 v0.24.0 - Fenotipagem e Estatistica"
+        return f"{PLUGIN_TITLE} - Fenotipagem e Estatistica"
 
     def icon(self):
         p = os.path.dirname(__file__)

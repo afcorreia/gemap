@@ -3,25 +3,42 @@ import math
 import random
 import processing
 from qgis.core import (
+    QgsCategorizedSymbolRenderer,
     QgsCoordinateReferenceSystem,
-    QgsVectorLayer,
-    QgsFields,
+    QgsDistanceArea,
     QgsFeature,
-    QgsGeometry,
-    QgsPointXY,
+    QgsFields,
     QgsFillSymbol,
-    QgsSingleSymbolRenderer,
+    QgsGeometry,
     QgsPalLayerSettings,
-    QgsTextFormat,
-    QgsTextBufferSettings,
-    QgsTextBackgroundSettings,
-    QgsVectorLayerSimpleLabeling,
+    QgsPointXY,
+    QgsProject,
     QgsProperty,
     QgsPropertyCollection,
+    QgsRendererCategory,
+    QgsSingleSymbolRenderer,
+    QgsTextBackgroundSettings,
+    QgsTextBufferSettings,
+    QgsTextFormat,
+    QgsVectorLayerSimpleLabeling,
 )
 from qgis.PyQt.QtCore import QSizeF
 from qgis.PyQt.QtGui import QColor, QFont
-from .qt_compat import make_qgs_field
+from .qt_compat import (
+    LABEL_MULTILINE_LEFT,
+    WKB_POLYGON,
+    create_memory_layer_preserve_crs,
+    make_qgs_field,
+)
+
+AREA_MODE_EXPERIMENTO = 0
+AREA_MODE_TALHAO = 1
+
+_CATEGORICAL_PALETTE = [
+    "#373A68", "#157006", "#B0284B", "#0277BD", "#EF6C00",
+    "#6A1B9A", "#00695C", "#C62828", "#2E7D32", "#4527A0",
+    "#AD1457", "#00838F", "#558B2F", "#D84315", "#283593",
+]
 
 
 def warn_if_geographic_crs(crs, feedback, context_label="operacao metrica"):
@@ -30,6 +47,45 @@ def warn_if_geographic_crs(crs, feedback, context_label="operacao metrica"):
             f"Aviso de CRS: '{crs.authid()}' esta em graus (geografico) durante {context_label}. "
             "Para precisao metrica exata em corredores/bordaduras, utilize um projeto ou camada em CRS projetado (ex.: UTM / SIRGAS 2000)."
         )
+
+
+def compute_feature_area_ha(geom, crs=None, project=None):
+    """Calcula área geodésica/elipsoidal em hectares (ha) via QgsDistanceArea."""
+    if not geom or geom.isEmpty():
+        return 0.0
+    try:
+        da = QgsDistanceArea()
+        if crs is not None and crs.isValid():
+            da.setSourceCrs(crs, (project or QgsProject.instance()).transformContext())
+        ell = (project or QgsProject.instance()).ellipsoid() if QgsProject.instance() else "WGS84"
+        da.setEllipsoid(ell if ell and ell != "NONE" else "WGS84")
+        area_m2 = float(da.measureArea(geom))
+        if math.isfinite(area_m2) and area_m2 >= 0.0:
+            return round(area_m2 / 10000.0, 4)
+    except Exception:
+        pass
+    try:
+        a = float(geom.area())
+        return round(a / 10000.0, 4) if math.isfinite(a) and a >= 0.0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def infer_vector_area_mode(vlayer):
+    """Infere o modo da camada ('TALHAO' vs 'EXPERIMENTO') a partir do esquema real de campos."""
+    if not vlayer or not hasattr(vlayer, "fields"):
+        return "EXPERIMENTO"
+    fnames = set(vlayer.fields().names())
+    if "Talhao" in fnames and "Tratamento" not in fnames:
+        return "TALHAO"
+    try:
+        prop = str(vlayer.customProperty("gemap_area_mode", "") or "").upper()
+        if prop in ("TALHAO", "EXPERIMENTO"):
+            if prop == "TALHAO" and "Tratamento" not in fnames:
+                return "TALHAO"
+    except Exception:
+        pass
+    return "EXPERIMENTO"
 
 
 def ensure_matching_crs(vlayer, target_crs, context, feedback):
@@ -59,14 +115,13 @@ def apply_edge_buffer_to_layer(shape_layer, buf_dist, feedback):
     if not shape_layer or not shape_layer.isValid() or buf_dist <= 0:
         return shape_layer
     warn_if_geographic_crs(shape_layer.crs(), feedback, "recuo de bordadura interna")
-    mem = QgsVectorLayer(
-        f"Polygon?crs={shape_layer.crs().authid()}",
+    mem = create_memory_layer_preserve_crs(
         "parcelas_util_bordadura",
-        "memory",
+        shape_layer.crs(),
+        fields=shape_layer.fields(),
+        wkb_type=WKB_POLYGON,
     )
     dp = mem.dataProvider()
-    dp.addAttributes(shape_layer.fields())
-    mem.updateFields()
 
     new_feats = []
     warn_count = 0
@@ -129,75 +184,24 @@ def configure_fast_layer_rendering(vlayer):
     vlayer.updateExtents()
 
 
-def _build_label_settings(field_or_expr, is_expression=False, x_field=None, y_field=None, font_pt=9.5):
-    ls = QgsPalLayerSettings()
-    ls.fieldName = field_or_expr
-    ls.isExpression = is_expression
-    ls.enabled = True
-
-    _applied_placement = False
-    try:
-        from qgis.core import Qgis
-        if hasattr(Qgis, "LabelPlacement") and hasattr(Qgis.LabelPlacement, "OverPoint"):
-            ls.placement = Qgis.LabelPlacement.OverPoint
-            _applied_placement = True
-    except Exception:
-        pass
-    if not _applied_placement:
-        for _cand in (
-            getattr(getattr(QgsPalLayerSettings, "Placement", None), "OverPoint", None),
-            getattr(QgsPalLayerSettings, "OverPoint", None),
-        ):
-            if _cand is not None and type(_cand).__name__ != "LabelPredefinedPointPosition":
-                try:
-                    ls.placement = _cand
-                    _applied_placement = True
-                    break
-                except TypeError:
-                    pass
-
-    try:
-        ls.multilineAlign = QgsPalLayerSettings.MultiLeft
-    except AttributeError:
-        try:
-            ls.multilineAlign = QgsPalLayerSettings.MultiLineAlign.MultiLeft
-        except Exception:
-            pass
-
-    if x_field and y_field:
-        props = QgsPropertyCollection("lbl_props")
-        for prop_key, fld_nm, is_field in [
-            ("PositionX", x_field, True),
-            ("PositionY", y_field, True),
-            ("Hali", "Center", False),
-            ("Vali", "Half", False),
-        ]:
-            try:
-                attr = getattr(QgsPalLayerSettings, prop_key, None)
-                if attr is None and hasattr(QgsPalLayerSettings, "Property"):
-                    attr = getattr(QgsPalLayerSettings.Property, prop_key, None)
-                if attr is not None:
-                    qprop = QgsProperty.fromField(fld_nm) if is_field else QgsProperty.fromValue(fld_nm)
-                    props.setProperty(attr, qprop)
-            except Exception:
-                pass
-        ls.setDataDefinedProperties(props)
-
-    tf = QgsTextFormat()
-    fnt = QFont("Sans Serif", int(round(font_pt)))
-    fnt.setBold(True)
-    tf.setFont(fnt)
-    tf.setSize(float(font_pt))
-    tf.setColor(QColor("#111111"))
-
-    bf = QgsTextBufferSettings()
-    bf.setEnabled(True)
-    bf.setSize(0.8)
-    bf.setColor(QColor("#FFFFFF"))
-    tf.setBuffer(bf)
-
-    ls.setFormat(tf)
-    return ls
+def _safe_label_expression(fnames, metric_name=None):
+    """Monta expressão QGIS segura usando attribute(...) sem falhar se colunas opcionais não existirem."""
+    if "Rotulo" in fnames:
+        return "Rotulo", False
+    if metric_name and f"{metric_name}_Med" in fnames:
+        safe_m = str(metric_name).replace("'", "''")
+        expr = (
+            "coalesce(to_string(attribute('Tratamento')), to_string(attribute('Talhao')), to_string(attribute('Codigo')), '') "
+            "|| '\\n' || replace(format_number(attribute('" + safe_m + "_Med'), 3), '.', ',')"
+        )
+        return expr, True
+    if "Tratamento" in fnames:
+        return "coalesce(to_string(attribute('Tratamento')), to_string(attribute('Codigo')), '')", True
+    if "Talhao" in fnames:
+        return "coalesce(to_string(attribute('Talhao')), to_string(attribute('Codigo')), '')", True
+    if "Codigo" in fnames:
+        return "to_string(attribute('Codigo'))", True
+    return None, False
 
 
 def apply_plot_summary_style(vlayer, metric_name=None, enable_labels=True):
@@ -214,24 +218,7 @@ def apply_plot_summary_style(vlayer, metric_name=None, enable_labels=True):
 
     if enable_labels:
         fnames = vlayer.fields().names()
-        lbl_field = None
-        is_expr = False
-        if "Rotulo" in fnames:
-            lbl_field = "Rotulo"
-            is_expr = False
-        elif metric_name and f"{metric_name}_Med" in fnames:
-            safe_m = str(metric_name).replace('"', '""')
-            lbl_field = (
-                'coalesce(to_string("Tratamento"), \'\') || \'\\n\' || '
-                'replace(format_number("' + safe_m + '_Med", 3), \'.\', \',\')'
-            )
-            is_expr = True
-        elif "Tratamento" in fnames:
-            lbl_field = '"Tratamento"'
-            is_expr = True
-        elif "Codigo" in fnames:
-            lbl_field = '"Codigo"'
-            is_expr = True
+        lbl_field, is_expr = _safe_label_expression(fnames, metric_name=metric_name)
 
         if lbl_field:
             ls = QgsPalLayerSettings()
@@ -239,11 +226,9 @@ def apply_plot_summary_style(vlayer, metric_name=None, enable_labels=True):
             ls.isExpression = is_expr
             ls.enabled = True
 
-            try:
-                ls.multilineAlign = QgsPalLayerSettings.MultiLeft
-            except AttributeError:
+            if LABEL_MULTILINE_LEFT is not None:
                 try:
-                    ls.multilineAlign = QgsPalLayerSettings.MultiLineAlign.MultiLeft
+                    ls.multilineAlign = LABEL_MULTILINE_LEFT
                 except Exception:
                     pass
 
@@ -305,6 +290,40 @@ def apply_plot_summary_style(vlayer, metric_name=None, enable_labels=True):
     vlayer.triggerRepaint()
 
 
+def apply_categorized_plot_style(vlayer, field_name=None, enable_labels=True):
+    """Aplica simbologia categorizada por Tratamento ou Talhao (preservando transparência do mapa de fundo)."""
+    if not vlayer or not vlayer.isValid():
+        return
+    fnames = vlayer.fields().names()
+    target = field_name
+    if not target or target not in fnames:
+        for cand in ("Tratamento", "Talhao", "Zona_Manejo", "Bloco"):
+            if cand in fnames:
+                target = cand
+                break
+    if not target:
+        apply_plot_summary_style(vlayer, enable_labels=enable_labels)
+        return
+
+    uniq_vals = sorted({str(ft[target]).strip() for ft in vlayer.getFeatures() if ft[target] is not None and str(ft[target]).strip() != ""})
+    categories = []
+    for idx, val in enumerate(uniq_vals):
+        hex_c = _CATEGORICAL_PALETTE[idx % len(_CATEGORICAL_PALETTE)]
+        qc = QColor(hex_c)
+        sym = QgsFillSymbol.createSimple({
+            "color": f"{qc.red()},{qc.green()},{qc.blue()},58",
+            "outline_color": hex_c,
+            "outline_width": "0.70",
+            "outline_width_unit": "MM",
+        })
+        categories.append(QgsRendererCategory(val, sym, val))
+
+    if categories:
+        apply_plot_summary_style(vlayer, enable_labels=enable_labels)
+        vlayer.setRenderer(QgsCategorizedSymbolRenderer(target, categories))
+        vlayer.triggerRepaint()
+
+
 def bilerp_pt(p1, p2, p3, p4, u, v):
     top_x = (1.0 - u) * p1.x() + u * p2.x()
     top_y = (1.0 - u) * p1.y() + u * p2.y()
@@ -313,27 +332,60 @@ def bilerp_pt(p1, p2, p3, p4, u, v):
     return QgsPointXY((1.0 - v) * top_x + v * bot_x, (1.0 - v) * top_y + v * bot_y)
 
 
-def build_design_fields():
+def build_design_fields(area_mode=AREA_MODE_EXPERIMENTO, include_factors=False):
+    """Constrói QgsFields para Modo EXPERIMENTO (0) ou Modo TALHAO (1 — sem Bloco/Tratamento)."""
     flds = QgsFields()
-    for n, k in [
-        ("Plot_ID", "int"),
-        ("Linha", "int"),
-        ("Coluna", "int"),
-        ("Bloco", "string"),
-        ("Tratamento", "string"),
-        ("Codigo", "string"),
-    ]:
+    if int(area_mode) == AREA_MODE_TALHAO:
+        spec = [
+            ("Plot_ID", "int"),
+            ("Talhao", "string"),
+            ("Cultivar", "string"),
+            ("Safra", "string"),
+            ("Zona_Manejo", "string"),
+            ("Area_ha", "double"),
+            ("Codigo", "string"),
+        ]
+    else:
+        spec = [
+            ("Plot_ID", "int"),
+            ("Linha", "int"),
+            ("Coluna", "int"),
+            ("Bloco", "string"),
+            ("Tratamento", "string"),
+            ("Trat_Cod", "string"),
+            ("Codigo", "string"),
+            ("Area_ha", "double"),
+        ]
+        if include_factors:
+            spec.extend([("Fator_A", "string"), ("Fator_B", "string")])
+
+    for n, k in spec:
         flds.append(make_qgs_field(n, k))
     return flds
 
 
-def assign_block_treat(pid, r_idx, c_idx, nr, nc, n_treats, rand_mode, rng_cache):
+def generate_latin_square_matrix(k, seed=None):
+    """Gera matriz k x k de Quadrado Latino casualizado (permutação de linhas, colunas e rótulos)."""
+    n = max(2, int(k))
+    rng = random.Random(seed) if (seed is not None and int(seed) > 0) else random.Random()
+    base = [[(r + c) % n for c in range(n)] for r in range(n)]
+    row_perm = list(range(n))
+    col_perm = list(range(n))
+    sym_perm = list(range(n))
+    rng.shuffle(row_perm)
+    rng.shuffle(col_perm)
+    rng.shuffle(sym_perm)
+    return [[f"T{sym_perm[base[r][c]] + 1:02d}" for c in col_perm] for r in row_perm]
+
+
+def assign_block_treat(pid, r_idx, c_idx, nr, nc, n_treats, rand_mode, rng_cache, rng=None):
     nt = max(1, int(n_treats))
     blk = f"B{r_idx:02d}"
+    rgen = rng if rng is not None else random
     if rand_mode == 1:
         if r_idx not in rng_cache:
             pool = [f"T{(i % nt) + 1:02d}" for i in range(nc)]
-            random.shuffle(pool)
+            rgen.shuffle(pool)
             rng_cache[r_idx] = pool
         pos = min(max(0, c_idx - 1), len(rng_cache[r_idx]) - 1)
         trt = rng_cache[r_idx][pos]
@@ -342,7 +394,10 @@ def assign_block_treat(pid, r_idx, c_idx, nr, nc, n_treats, rand_mode, rng_cache
     return blk, trt, f"P{pid:03d}_{blk}_{trt}"
 
 
-def generate_bilinear_grid(p1, p2, p3, p4, nr, nc, bx, by, serp, n_treats, rand_mode, flds, sink):
+def generate_bilinear_grid(
+    p1, p2, p3, p4, nr, nc, bx, by, serp, n_treats, rand_mode, flds, sink,
+    area_mode=AREA_MODE_EXPERIMENTO, seed=None, crs=None, include_factors=False,
+):
     w_top = math.hypot(p2.x() - p1.x(), p2.y() - p1.y())
     w_bot = math.hypot(p3.x() - p4.x(), p3.y() - p4.y())
     h_left = math.hypot(p4.x() - p1.x(), p4.y() - p1.y())
@@ -354,6 +409,9 @@ def generate_bilinear_grid(p1, p2, p3, p4, nr, nc, bx, by, serp, n_treats, rand_
     dv_buf = (by / 2.0) / avg_h
     pid = 1
     rng_cache = {}
+    rng = random.Random(int(seed)) if (seed is not None and int(seed) > 0) else random.Random()
+    fnames = flds.names()
+
     for r in range(nr):
         v0 = (r / float(nr)) + dv_buf
         v1 = ((r + 1) / float(nr)) - dv_buf
@@ -370,9 +428,38 @@ def generate_bilinear_grid(p1, p2, p3, p4, nr, nc, bx, by, serp, n_treats, rand_
             c3 = bilerp_pt(p1, p2, p3, p4, u1, v1)
             c4 = bilerp_pt(p1, p2, p3, p4, u0, v1)
             g = QgsGeometry.fromPolygonXY([[c1, c2, c3, c4, c1]])
-            blk, trt, cod = assign_block_treat(pid, r + 1, c + 1, nr, nc, n_treats, rand_mode, rng_cache)
+            area_ha = compute_feature_area_ha(g, crs=crs)
             ft = QgsFeature(flds)
             ft.setGeometry(g)
-            ft.setAttributes([pid, r + 1, c + 1, blk, trt, cod])
+
+            if int(area_mode) == AREA_MODE_TALHAO:
+                t_lbl = f"Talhao_{pid:02d}"
+                cod = f"TAL_{pid:03d}"
+                vals_map = {
+                    "Plot_ID": pid,
+                    "Talhao": t_lbl,
+                    "Cultivar": "",
+                    "Safra": "",
+                    "Zona_Manejo": "",
+                    "Area_ha": area_ha,
+                    "Codigo": cod,
+                }
+            else:
+                blk, trt, cod = assign_block_treat(
+                    pid, r + 1, c + 1, nr, nc, n_treats, rand_mode, rng_cache, rng=rng
+                )
+                vals_map = {
+                    "Plot_ID": pid,
+                    "Linha": r + 1,
+                    "Coluna": c + 1,
+                    "Bloco": blk,
+                    "Tratamento": trt,
+                    "Trat_Cod": trt,
+                    "Codigo": cod,
+                    "Area_ha": area_ha,
+                    "Fator_A": "",
+                    "Fator_B": "",
+                }
+            ft.setAttributes([vals_map.get(fn) for fn in fnames])
             sink.addFeature(ft)
             pid += 1

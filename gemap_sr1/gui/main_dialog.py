@@ -13,6 +13,8 @@ from qgis.PyQt.QtGui import QPixmap
 from qgis.core import QgsApplication
 from qgis.gui import QgsMapLayerComboBox
 from .map_tools import FourPointCaptureTool
+from .plot_layout_editor_dialog import PlotLayoutEditorDialog
+from .stats_execution_dialog import GemapStatsExecutionDialog
 from .threshold_dialog import ClassThresholdDialog
 from .execution_dialog import GemapContextualExecutionDialog
 from .styles import is_dark_theme, step_box_stylesheet, action_btn_stylesheet
@@ -20,15 +22,23 @@ from ..core.band_stacker import discover_bands_in_source
 from ..core.input_inspector import format_inspection_html, inspect_inputs
 from ..core.workflow_specs import resolve_allowed_dock_options
 from ..core.qt_compat import (
+    ALIGN_CENTER,
+    DOCK_AREA_LEFT,
+    DOCK_AREA_RIGHT,
+    FRAME_NO_FRAME,
+    FRAME_STYLED_PANEL,
     LAYER_FILTER_POLYGON,
     LAYER_FILTER_RASTER,
     exec_dialog,
+    load_project_setting,
+    save_project_setting,
 )
 from ..core.raster_ops import (
     ALL_INDICES_LIST,
     infer_metric_name_from_layer,
     resolve_agronomic_profile_defaults,
 )
+from ..core.version import PLUGIN_TITLE, PLUGIN_VERSION, ZENODO_DOI
 
 
 SENSOR_OPTIONS = [
@@ -56,7 +66,7 @@ class UserManualDialog(QDialog):
 
     def __init__(self, initial_tab=0, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("GEMAP SR1 v0.24.0 — Instruções e Guia das Ferramentas")
+        self.setWindowTitle(f"{PLUGIN_TITLE} — Instruções e Guia das Ferramentas")
         self.resize(840, 670)
         lay = QVBoxLayout(self)
 
@@ -67,9 +77,11 @@ class UserManualDialog(QDialog):
         )
         hlay = QVBoxLayout(hdr)
         hlay.setSpacing(2)
-        lbl_t = QLabel("Manual Operacional — GEMAP SR1 (v0.24.0)")
+        lbl_t = QLabel(f"Manual Operacional — {PLUGIN_TITLE}")
         lbl_t.setStyleSheet("color: #FFFFFF; font-weight: bold; font-size: 11.5pt; border: none;")
-        lbl_s = QLabel("Guia detalhado por etapa do painel principal • Unioeste / CCA-MCR (QGIS 3.34 LTR & 4.x)")
+        lbl_s = QLabel(
+            f"Guia detalhado por etapa do painel principal • GEMAP / CCA / Unioeste (QGIS 3.34 LTR & 4.x • DOI: {ZENODO_DOI})"
+        )
         lbl_s.setStyleSheet("color: #DCE1F9; font-size: 8.8pt; border: none;")
         hlay.addWidget(lbl_t)
         hlay.addWidget(lbl_s)
@@ -80,12 +92,14 @@ class UserManualDialog(QDialog):
         tab_overview = QTextBrowser()
         tab_overview.setOpenExternalLinks(True)
         tab_overview.setHtml(
-            """
+            f"""
             <h2 style="color:#373A68;">Visão Geral do Fluxo de Trabalho</h2>
-            <p>O <b>GEMAP SR1 (v0.24.0)</b> integra em 3 etapas sequenciais a delimitação de parcelas ou talhões,
-            a validação pré-voo de qualidade (SRC, GSD, radiometria e nuvens), o <b>Assistente de Execução Contextual</b>
-            (exibindo somente opções compatíveis com a fonte, bandas físicas e cultura, calculando estritamente apenas o que
-            estiver marcado) e a análise estatística experimental, de talhões comerciais e de séries temporais.</p>
+            <p>O <b>{PLUGIN_TITLE}</b> integra em 3 etapas sequenciais a delimitação e edição de parcelas experimentais
+            ou talhões comerciais (<b>1A–1D</b>), a validação pré-voo de qualidade (SRC, GSD, radiometria e nuvens),
+            o <b>Assistente de Execução Contextual</b> com processamento assíncrono em GeoTIFF tiled/BigTIFF e a análise
+            estatística experimental (<b>DIC, DBC, DQL, Fatorial Duplo e Parcelas Subdivididas</b>), de talhões comerciais
+            e de séries temporais, entregando como produto único <b>JSON canônico + PDF Cartográfico Multipáginas (300 DPI)</b>
+            via Compositor de Impressão do QGIS (com exportações <code>.xlsx</code> e <code>.R</code> opcionais).</p>
             <table border="1" cellspacing="0" cellpadding="6" style="border-collapse:collapse; width:100%; border-color:#D0D4E4;">
               <tr style="background-color:#373A68; color:#FFFFFF;">
                 <th style="width:24%;">Etapa do Menu</th>
@@ -93,19 +107,19 @@ class UserManualDialog(QDialog):
                 <th style="width:38%;">Principais saídas geradas</th>
               </tr>
               <tr>
-                <td><b>1. Camadas, Parcelas e Bordadura</b></td>
-                <td>Fonte de entrada (Ortofoto Multibanda, Bandas Separadas/Sentinel-2 <code>.SAFE/.zip</code> ou Índice Pronto), parcelas (1A/1B/1C), data <code>DD/MM/AA</code>, bordadura métrica e diagnóstico pré-voo.</td>
-                <td>Malha vetorial de parcelas e diagnóstico imediato de SRC, densidade de pixels, radiometria e nuvens (<code>SCL</code>).</td>
+                <td><b>1. Camadas, Parcelas e Croqui (1A–1D)</b></td>
+                <td>Fonte de entrada (Ortofoto Multibanda, Bandas Separadas/Sentinel-2 <code>.SAFE/.zip</code> ou Índice Pronto), malhas (1A/1B/1C), <b>Editor 1D de Croqui/Talhões</b>, data <code>DD/MM/AA</code>, bordadura métrica e diagnóstico pré-voo.</td>
+                <td>Malha vetorial de parcelas ou talhões comerciais com <code>Area_ha</code>, matriz 2D editável e diagnóstico imediato de SRC, densidade de pixels, radiometria e nuvens (<code>SCL</code>).</td>
               </tr>
               <tr style="background-color:#F8FAFC;">
                 <td><b>2. Sensor, Perfil e Classificação</b></td>
                 <td>Sensor, perfil agronômico (cultura/estádio, daninhas, termal ou índice pronto <code>02D</code>) e limiares no histograma (<code>k·DP</code> ou corte assimétrico).</td>
-                <td>Subpastas <code>Rasters/</code> (<code>.tif</code> + <code>.qml</code>), <code>Vetores/GEMAP_DDMMAA.gpkg</code> (multi-tabela único) e <code>Relatorios/</code>, carregadas em grupo isolado no topo do QGIS.</td>
+                <td>Subpastas <code>Rasters/</code> (GeoTIFF tiled + <code>.qml</code>), <code>Vetores/GEMAP_DDMMAA.gpkg</code> (multi-tabela único) e <code>Relatorios/*.json</code> (planilha <code>.xlsx</code> opcional).</td>
               </tr>
               <tr>
                 <td><b>3. Estatística e Relatórios</b></td>
-                <td>3A (ANOVA DIC/DBC + Tukey), 3B (Talhões Dentro/Entre sem ANOVA) ou 3C (Séries Temporais Multi-Datas + AACVV, compatível com GPKG multi-tabela).</td>
-                <td>Relatórios interativos, exportação em <code>.PDF</code> com metadados, gráficos 300 DPI, planilha <code>.xlsx</code> e script <code>.R</code> seguro.</td>
+                <td>3A (DIC, DBC, DQL, Fatorial Duplo e Split-Plot + Tukey-Kramer), 3B (Talhões Dentro/Entre sem ANOVA) ou 3C (Séries Temporais Multi-Datas + AACVV).</td>
+                <td><b>JSON canônico</b> + <b>PDF Cartográfico Multipáginas 300 DPI</b> (prancha cartográfica + tabelas + gráficos, editável no Compositor do QGIS); <code>.xlsx</code> e <code>.R</code> opcionais.</td>
               </tr>
             </table>
             """
@@ -153,9 +167,10 @@ class UserManualDialog(QDialog):
             """
             <h2 style="color:#00695C;">Etapa 3 — Estatística Experimental, Talhões e Séries Temporais</h2>
             <ul>
-              <li><b>3A. Parcelas Experimentais (ANOVA DIC / DBC):</b> ANOVA balanceada ou desbalanceada (MQO Tipo II), Teste de Tukey (5%) com agrupamento exato de letras, Shapiro-Wilk, gráficos 300 DPI, <code>.xlsx</code>, <code>.PDF</code> e script <code>.R</code> (<i>ExpDes.pt</i>).</li>
-              <li><b>3B. Análise de Talhões (Sem ANOVA):</b> avaliação individual dentro de cada talhão por ID (média, mediana, percentis, IQR, IUD%, zonas e gradiente X/Y) ou comparação entre talhões (Teste <i>t</i> de Welch, Mann-Whitney U e Kruskal-Wallis com ajuste de Holm e letras).</li>
+              <li><b>3A. Parcelas Experimentais:</b> ANOVA nativa em Python para <b>DIC</b>, <b>DBC</b> (balanceado e MQO Tipo II), <b>Quadrado Latino (DQL)</b>, <b>Fatorial Duplo (A × B em DIC/DBC)</b> com desdobramento automático de interação e <b>Parcelas Subdivididas (Split-Plot em DIC/DBC)</b> com Erro A, Erro B e aproximação de Satterthwaite (1946); pressupostos completos (Shapiro-Wilk, Bartlett e Levene) e Tukey-Kramer (5% ou 1%).</li>
+              <li><b>3B. Análise de Talhões (Sem ANOVA):</b> avaliação individual dentro de cada talhão por ID (média, mediana, percentis, IQR, IUD%, zonas e gradiente X/Y) ou comparação entre talhões (Teste <i>t</i> de Welch / Mann-Whitney U guiados por Shapiro-Wilk e Kruskal-Wallis com ajuste de Holm e letras).</li>
               <li><b>3C. Séries Temporais (Multi-Datas):</b> lê automaticamente tanto arquivos <code>&lt;INDICE&gt;_DDMMAA.gpkg</code> antigos quanto o GeoPackage multi-tabela consolidado <code>Vetores/GEMAP_DDMMAA.gpkg</code>, acompanhando 1 talhão, vários talhões ou parcelas experimentais em 2+ datas (testes pareados <i>t</i>/Wilcoxon, Friedman, taxa diária e <b>AACVV</b>).</li>
+              <li><b>Produto Único de Relatório:</b> toda execução gera o manifesto <code>.json</code> (Schema 1.0 auditável) e permite exportar <b>PDF Cartográfico Multipáginas (300 DPI)</b> via <code>QgsPrintLayout</code> nativo ou abrir diretamente no <b>Compositor de Impressão do QGIS</b>. Planilhas <code>.xlsx</code> estilizadas e scripts <code>.R</code> (<i>ExpDes.pt</i>) ficam disponíveis sob demanda como exportações opcionais.</li>
             </ul>
             """
         )
@@ -178,22 +193,22 @@ class GemapSR1DockWidget(QDockWidget):
     """Painel lateral encaixável (DockWidget) com fluxo sequencial."""
 
     def __init__(self, iface, parent=None):
-        super().__init__("GEMAP SR1 v0.24.0 — Fluxo de Trabalho", parent or iface.mainWindow())
+        super().__init__(f"{PLUGIN_TITLE} — Fluxo de Trabalho", parent or iface.mainWindow())
         self.setObjectName("GemapSR1WorkflowDock")
         self.iface = iface
         self.canvas = iface.mapCanvas()
         self.map_tool = None
-        self.k_std_value = 0.5
+        self.k_std_value = float(load_project_setting("dock_k_std", default=0.5, scope="gemap_sr1") or 0.5)
         self.manual_bounds = None
         self._last_inspection = None
         self.pdir = os.path.dirname(os.path.dirname(__file__))
         self._dark = is_dark_theme(self)
 
-        self.setAllowedAreas(
-            Qt.DockWidgetArea.RightDockWidgetArea | Qt.DockWidgetArea.LeftDockWidgetArea
-        )
+        if DOCK_AREA_RIGHT is not None and DOCK_AREA_LEFT is not None:
+            self.setAllowedAreas(DOCK_AREA_RIGHT | DOCK_AREA_LEFT)
         self.setMinimumWidth(340)
         self._build_ui()
+        self._restore_dock_settings()
 
     def _find_icon_path(self):
         for rel in (
@@ -221,7 +236,8 @@ class GemapSR1DockWidget(QDockWidget):
     def _build_ui(self):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        if FRAME_NO_FRAME is not None:
+            scroll.setFrameShape(FRAME_NO_FRAME)
 
         container = QWidget()
         lay = QVBoxLayout(container)
@@ -250,7 +266,7 @@ class GemapSR1DockWidget(QDockWidget):
         tbox.setSpacing(1)
         lbl_t = QLabel("GEMAP SR1 — Agricultura de Precisão")
         lbl_t.setStyleSheet("color: #FFFFFF; font-weight: bold; font-size: 10.5pt; border: none;")
-        lbl_s = QLabel("Unioeste / CCA-MCR • v0.24.0")
+        lbl_s = QLabel(f"GEMAP / CCA / Unioeste • v{PLUGIN_VERSION}")
         lbl_s.setStyleSheet("color: #DCE1F9; font-size: 8.5pt; border: none;")
         tbox.addWidget(lbl_t)
         tbox.addWidget(lbl_s)
@@ -354,7 +370,8 @@ class GemapSR1DockWidget(QDockWidget):
         today_ddmmyy = datetime.date.today().strftime("%d/%m/%y")
         self.txt_img_date.setInputMask("00/00/00;_")
         self.txt_img_date.setPlaceholderText(today_ddmmyy)
-        self.txt_img_date.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if ALIGN_CENTER is not None:
+            self.txt_img_date.setAlignment(ALIGN_CENTER)
         self.txt_img_date.setFixedWidth(92)
         self.txt_img_date.setToolTip(
             f"Informe a data da imagem no formato DD/MM/AA (ex.: {today_ddmmyy}). "
@@ -400,9 +417,19 @@ class GemapSR1DockWidget(QDockWidget):
         row_grid.addWidget(btn_1c)
         g1_lay.addLayout(row_grid)
 
+        btn_1d = QPushButton("1D: Croqui / Talhões (Renomear e Editar Tabela)")
+        btn_1d.setToolTip(
+            "Abrir Editor Interativo 1D para renomear tratamentos, definir Fator A/B, "
+            "sortear DQL/DBC/Split-Plot, colar croqui do Excel ou cadastrar Talhões Comerciais"
+        )
+        btn_1d.setStyleSheet(action_btn_stylesheet("#373A68"))
+        btn_1d.clicked.connect(self._open_plot_layout_editor)
+        g1_lay.addWidget(btn_1d)
+
         # Barra compacta de Diagnóstico Pré-Voo
         self.frm_diag = QFrame()
-        self.frm_diag.setFrameShape(QFrame.Shape.StyledPanel)
+        if FRAME_STYLED_PANEL is not None:
+            self.frm_diag.setFrameShape(FRAME_STYLED_PANEL)
         d_lay = QHBoxLayout(self.frm_diag)
         d_lay.setContentsMargins(6, 4, 6, 4)
         d_lay.setSpacing(6)
@@ -476,17 +503,20 @@ class GemapSR1DockWidget(QDockWidget):
         g3_lay.setSpacing(6)
 
         row_g3_hdr = QHBoxLayout()
-        lbl_st = QLabel("ANOVA (DIC / DBC), Talhões (sem ANOVA), Séries Temporais (AACVV), gráficos 300 DPI, .PDF, .xlsx e .R.")
+        lbl_st = QLabel(
+            "DIC, DBC, DQL, Fatorial Duplo, Split-Plot, Talhões (sem ANOVA), Séries (AACVV) • "
+            "Produto: JSON + PDF Cartográfico 300 DPI (.xlsx e .R opcionais)."
+        )
         lbl_st.setWordWrap(True)
         lbl_st.setStyleSheet("font-size: 8.8pt;")
         row_g3_hdr.addWidget(lbl_st, 1)
         row_g3_hdr.addWidget(
-            self._make_section_help_btn(3, "Ajuda da Etapa 3: ANOVA, Talhões, Séries Temporais, PDF e Exportação R")
+            self._make_section_help_btn(3, "Ajuda da Etapa 3: Delineamentos, Talhões, Séries Temporais, JSON e PDF Cartográfico")
         )
         g3_lay.addLayout(row_g3_hdr)
 
-        btn_stats = QPushButton("3A. Parcelas Experimentais (ANOVA DIC / DBC)")
-        btn_stats.setToolTip("Análise de variância (DIC/DBC) e Teste de Tukey (5%) para experimentos com parcelas, blocos e tratamentos")
+        btn_stats = QPushButton("3A. Parcelas Experimentais (DIC / DBC / DQL / Fatorial / Split-Plot)")
+        btn_stats.setToolTip("ANOVA, pressupostos (Shapiro/Bartlett/Levene) e Tukey-Kramer para DIC, DBC, DQL, Fatorial Duplo e Parcelas Subdivididas")
         btn_stats.setStyleSheet(action_btn_stylesheet("#00695C"))
         btn_stats.clicked.connect(self._run_stats_pipeline)
         g3_lay.addWidget(btn_stats)
@@ -520,10 +550,58 @@ class GemapSR1DockWidget(QDockWidget):
             lambda: self._on_bands_source_selected(self.txt_bands_source.text())
         )
         self.cmb_shape.layerChanged.connect(self._refresh_preflight_diagnostic)
-        self.chk_edge_buffer.toggled.connect(self._refresh_preflight_diagnostic)
-        self.spn_edge_buffer.valueChanged.connect(self._refresh_preflight_diagnostic)
+        self.chk_edge_buffer.toggled.connect(self._on_dock_setting_changed)
+        self.spn_edge_buffer.valueChanged.connect(self._on_dock_setting_changed)
+        self.chk_group_outputs.toggled.connect(self._save_dock_settings)
+        self.txt_img_date.editingFinished.connect(self._save_dock_settings)
 
         QTimer.singleShot(150, self._refresh_preflight_diagnostic)
+
+    def _restore_dock_settings(self):
+        try:
+            saved_src = load_project_setting("dock_input_source", default=None, scope="gemap_sr1")
+            if saved_src is not None and 0 <= int(saved_src) < self.cmb_input_source.count():
+                self.cmb_input_source.setCurrentIndex(int(saved_src))
+            saved_eb = load_project_setting("dock_edge_buffer_on", default=None, scope="gemap_sr1")
+            if saved_eb is not None:
+                self.chk_edge_buffer.setChecked(bool(saved_eb))
+            saved_ed = load_project_setting("dock_edge_buffer_dist", default=None, scope="gemap_sr1")
+            if saved_ed is not None:
+                self.spn_edge_buffer.setValue(float(saved_ed))
+            saved_grp = load_project_setting("dock_group_outputs", default=None, scope="gemap_sr1")
+            if saved_grp is not None:
+                self.chk_group_outputs.setChecked(bool(saved_grp))
+            saved_dt = load_project_setting("dock_img_date", default="", scope="gemap_sr1")
+            if saved_dt and len("".join(c for c in str(saved_dt) if c.isdigit())) == 6:
+                self.txt_img_date.setText(str(saved_dt))
+        except Exception:
+            pass
+
+    def _save_dock_settings(self, *_args):
+        try:
+            save_project_setting("dock_input_source", int(self.cmb_input_source.currentIndex()), scope="gemap_sr1")
+            save_project_setting("dock_edge_buffer_on", bool(self.chk_edge_buffer.isChecked()), scope="gemap_sr1")
+            save_project_setting("dock_edge_buffer_dist", float(self.spn_edge_buffer.value()), scope="gemap_sr1")
+            save_project_setting("dock_group_outputs", bool(self.chk_group_outputs.isChecked()), scope="gemap_sr1")
+            save_project_setting("dock_k_std", float(self.k_std_value), scope="gemap_sr1")
+            save_project_setting("dock_img_date", self.txt_img_date.text().strip(), scope="gemap_sr1")
+        except Exception:
+            pass
+
+    def _on_dock_setting_changed(self, *_args):
+        self._save_dock_settings()
+        self._refresh_preflight_diagnostic()
+
+    def _open_plot_layout_editor(self):
+        self.cleanup_map_tool()
+        sl = self.cmb_shape.currentLayer()
+        dlg = PlotLayoutEditorDialog(
+            iface=self.iface,
+            initial_layer=sl,
+            parent=self.iface.mainWindow() if self.iface else self,
+        )
+        exec_dialog(dlg)
+        self._refresh_preflight_diagnostic()
 
     def _current_input_mode_and_source(self):
         src_idx = self.cmb_input_source.currentIndex()
@@ -715,7 +793,7 @@ class GemapSR1DockWidget(QDockWidget):
     def _open_inspection_details_dialog(self):
         rep = self._refresh_preflight_diagnostic()
         dlg = QDialog(self.iface.mainWindow())
-        dlg.setWindowTitle("Diagnóstico Pré-Voo — GEMAP SR1 v0.24.0")
+        dlg.setWindowTitle(f"Diagnóstico Pré-Voo — {PLUGIN_TITLE}")
         dlg.resize(620, 460)
         vlay = QVBoxLayout(dlg)
         tb = QTextBrowser()
@@ -782,6 +860,9 @@ class GemapSR1DockWidget(QDockWidget):
         mode, src = self._current_input_mode_and_source()
         s_code = SENSOR_OPTIONS[self.cmb_sensor.currentIndex()][1]
         p_code = PROFILE_OPTIONS[self.cmb_profile.currentIndex()][1]
+        th_mode = None
+        if p_code == 8 and self._last_inspection:
+            th_mode = self._last_inspection.get("auto_adjustments", {}).get("thermal_conversion_mode")
         dlg = ClassThresholdDialog(
             raster_layer=src if mode != "bands_folder" else None,
             sensor_preset=s_code,
@@ -790,10 +871,13 @@ class GemapSR1DockWidget(QDockWidget):
             manual_bounds=self.manual_bounds,
             bands_source_path=src if mode == "bands_folder" else None,
             input_mode=mode,
+            thermal_conv_mode=th_mode,
+            shape_layer=self.cmb_shape.currentLayer(),
             parent=self,
         )
         if exec_dialog(dlg):
             self.k_std_value = dlg.selected_k
+            self._save_dock_settings()
             if dlg.use_manual_bounds:
                 lo_b, hi_b = dlg.selected_bounds
                 self.manual_bounds = (lo_b, hi_b)
@@ -998,25 +1082,46 @@ class GemapSR1DockWidget(QDockWidget):
         self.open_alg("gemap_sr1:dji_thermal_pipeline", params)
 
     def _run_stats_pipeline(self):
-        params = {"IMG_DATE": self._img_date_ddmmaa()}
-        sl = self.cmb_shape.currentLayer()
-        if sl is not None:
-            params["INPUT_LAYER"] = sl.id()
-        self.open_alg("gemap_sr1:stats_graphics_pipeline", params)
+        dlg = GemapStatsExecutionDialog(
+            mode_key="experimental",
+            iface=self.iface,
+            initial_layer=self.cmb_shape.currentLayer(),
+            img_date_ddmmaa=self._img_date_ddmmaa(),
+            k_std=self.k_std_value,
+            on_open_classic_processing=self.open_alg,
+            parent=self.iface.mainWindow() if self.iface else self,
+        )
+        exec_dialog(dlg)
+        if dlg.last_results is not None:
+            self._set_status("Estatística experimental concluída (JSON gerado).")
 
     def _run_field_plot_stats_pipeline(self):
-        params = {
-            "IMG_DATE": self._img_date_ddmmaa(),
-            "STD_MULTIPLIER": self.k_std_value,
-        }
-        sl = self.cmb_shape.currentLayer()
-        if sl is not None:
-            params["INPUT_LAYER"] = sl.id()
-        self.open_alg("gemap_sr1:field_plot_stats_pipeline", params)
+        dlg = GemapStatsExecutionDialog(
+            mode_key="talhoes",
+            iface=self.iface,
+            initial_layer=self.cmb_shape.currentLayer(),
+            img_date_ddmmaa=self._img_date_ddmmaa(),
+            k_std=self.k_std_value,
+            on_open_classic_processing=self.open_alg,
+            parent=self.iface.mainWindow() if self.iface else self,
+        )
+        exec_dialog(dlg)
+        if dlg.last_results is not None:
+            self._set_status("Análise de talhões concluída (JSON gerado).")
 
     def _run_time_series_pipeline(self):
-        params = {"ID_COL": "Plot_ID"}
-        self.open_alg("gemap_sr1:time_series_pipeline", params)
+        dlg = GemapStatsExecutionDialog(
+            mode_key="series",
+            iface=self.iface,
+            initial_layer=self.cmb_shape.currentLayer(),
+            img_date_ddmmaa=self._img_date_ddmmaa(),
+            k_std=self.k_std_value,
+            on_open_classic_processing=self.open_alg,
+            parent=self.iface.mainWindow() if self.iface else self,
+        )
+        exec_dialog(dlg)
+        if dlg.last_results is not None:
+            self._set_status("Análise de séries temporais concluída (JSON gerado).")
 
     def start_4pt_capture(self):
         self.cleanup_map_tool()

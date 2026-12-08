@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Assistente de Execução Contextual (Opção A — GEMAP SR1 v0.24.0).
+"""Assistente de Execução Contextual (Opção A — GEMAP SR1 v0.30.0).
 Exibe exclusivamente as opções pertinentes à fonte, bandas físicas reais,
 sensor, perfil agronômico e camada de parcelas já definidos no painel lateral."""
 import os
@@ -33,6 +33,7 @@ from qgis.PyQt.QtWidgets import (
 )
 from qgis.core import (
     QgsApplication,
+    QgsProcessingAlgRunnerTask,
     QgsProcessingContext,
     QgsProcessingFeedback,
     QgsProject,
@@ -40,7 +41,9 @@ from qgis.core import (
 )
 
 from .styles import action_btn_stylesheet, is_dark_theme, step_box_stylesheet
+from ..core.qt_compat import FRAME_NO_FRAME, FRAME_STYLED_PANEL
 from ..core.raster_ops import ALL_INDICES_LIST, infer_metric_name_from_layer
+from ..core.version import PLUGIN_TITLE, PLUGIN_VERSION
 from ..core.workflow_specs import (
     INDEX_LABELS_PT,
     resolve_workflow_context,
@@ -165,9 +168,15 @@ class GemapContextualExecutionDialog(QDialog):
         self.on_open_classic_processing = on_open_classic_processing
         self._dark = is_dark_theme(self)
         self._active_feedback = None
+        self._active_task = None
+        self._active_ctx = None
+        self._active_alg = None
+        self._active_params = None
+        self._active_out_dir = ""
         self._running = False
         self.last_results = None
         self.last_output_dir = ""
+        self.chk_export_xlsx = None
 
         self.has_plot_layer = bool(self.shape_layer is not None and self.shape_layer.isValid())
         self.ctx = resolve_workflow_context(
@@ -229,10 +238,10 @@ class GemapContextualExecutionDialog(QDialog):
         self.chk_ready_otsu = None
 
         title_map = {
-            "spectral": "Execução Contextual — Índices Espectrais (v0.24.0)",
-            "weeds": "Execução Contextual — Plantas Daninhas (v0.24.0)",
-            "thermal": "Execução Contextual — Termal DJI / CWSI (v0.24.0)",
-            "precomputed_index": "Execução Contextual — Índices Já Processados (v0.24.0)",
+            "spectral": f"Execução Contextual — Índices Espectrais (v{PLUGIN_VERSION})",
+            "weeds": f"Execução Contextual — Plantas Daninhas (v{PLUGIN_VERSION})",
+            "thermal": f"Execução Contextual — Termal DJI / CWSI (v{PLUGIN_VERSION})",
+            "precomputed_index": f"Execução Contextual — Índices Já Processados (v{PLUGIN_VERSION})",
         }
         self.setWindowTitle(f"GEMAP SR1 — {title_map.get(self.pipeline_mode, 'Execução Contextual')}")
         self.resize(650, 620)
@@ -309,7 +318,8 @@ class GemapContextualExecutionDialog(QDialog):
         main_lay.addWidget(hdr)
 
         summary_card = QFrame()
-        summary_card.setFrameShape(QFrame.Shape.StyledPanel)
+        if FRAME_STYLED_PANEL is not None:
+            summary_card.setFrameShape(FRAME_STYLED_PANEL)
         sc_bg = "#252836" if self._dark else "#EEF2F7"
         sc_bd = "#3E445B" if self._dark else "#C5D0DC"
         sc_fg = "#ECEFF1" if self._dark else "#1F2937"
@@ -327,7 +337,8 @@ class GemapContextualExecutionDialog(QDialog):
         # Área rolável com opções estritamente contextuais
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        if FRAME_NO_FRAME is not None:
+            scroll.setFrameShape(FRAME_NO_FRAME)
         body = QWidget()
         body_lay = QVBoxLayout(body)
         body_lay.setSpacing(8)
@@ -341,6 +352,14 @@ class GemapContextualExecutionDialog(QDialog):
             self._build_thermal_section(body_lay)
         else:
             self._build_precomputed_section(body_lay)
+
+        # Opção padronizada de exportação tabular .xlsx (DESATIVADA por padrão — JSON é sempre salvo)
+        if self.ctx["show_plot_metrics"]:
+            self.chk_export_xlsx = QCheckBox(
+                "Exportar planilha tabular (.xlsx) adicional em Relatorios/ (opcional — JSON é sempre gerado)"
+            )
+            self.chk_export_xlsx.setChecked(False)
+            body_lay.addWidget(self.chk_export_xlsx)
 
         body_lay.addStretch()
         scroll.setWidget(body)
@@ -945,6 +964,7 @@ class GemapContextualExecutionDialog(QDialog):
             "USE_EDGE_BUFFER": self.use_edge_buffer,
             "EDGE_BUFFER_DIST": self.edge_buffer_dist,
             "GROUP_OUTPUTS": self.group_outputs,
+            "EXPORT_XLSX": bool(self.chk_export_xlsx.isChecked()) if self.chk_export_xlsx is not None else False,
         }
         if out_path:
             common_base["OUTPUT_FOLDER"] = out_path
@@ -1105,6 +1125,72 @@ class GemapContextualExecutionDialog(QDialog):
         else:
             self.reject()
 
+    def _create_processing_context(self, fb):
+        try:
+            from processing.tools import dataobjects
+            return dataobjects.createContext(fb)
+        except Exception:
+            ctx = QgsProcessingContext()
+            ctx.setProject(QgsProject.instance())
+            ctx.setFeedback(fb)
+            return ctx
+
+    def _finish_execution(self, ok, results, alg, ctx, fb, params, out_dir):
+        try:
+            if ok and not self.group_outputs:
+                try:
+                    from processing.gui.Postprocessing import handleAlgorithmResults
+                    handleAlgorithmResults(alg, ctx, fb, params)
+                except Exception:
+                    pass
+        finally:
+            self._running = False
+            self._active_feedback = None
+            self._active_task = None
+            self._active_ctx = None
+            self._active_alg = None
+            self._active_params = None
+            self.btn_classic.setEnabled(True)
+            self._update_run_button_state()
+
+        if ok:
+            self.last_results = results or {}
+            self.last_output_dir = out_dir
+            self.pbar.setValue(100)
+            fb.pushInfo(f"Processamento concluído com sucesso! Saídas gravadas em: {out_dir}")
+            self.btn_open_folder.setVisible(True)
+            self.btn_cancel.setText("Fechar")
+            if self.iface and self.iface.messageBar():
+                mb = self.iface.messageBar()
+                getattr(mb, "pushSuccess", mb.pushInfo)(
+                    PLUGIN_TITLE,
+                    f"Processamento concluído. Resultados salvos em {out_dir}.",
+                )
+        else:
+            if fb.isCanceled():
+                fb.pushWarning("Execução cancelada pelo usuário.")
+            self.btn_cancel.setText("Voltar")
+
+    def run_synchronously(self, out_dir):
+        """Executa o algoritmo de forma síncrona (sem dupla execução) para testes e fallback."""
+        os.makedirs(out_dir, exist_ok=True)
+        alg_id, params = self.build_parameters(out_dir=out_dir)
+        alg = QgsApplication.processingRegistry().createAlgorithmById(alg_id)
+        if alg is None:
+            raise RuntimeError(f"Algoritmo '{alg_id}' indisponível no Processing.")
+        fb = _ContextualGuiFeedback(self.pbar, self.txt_log)
+        ctx = self._create_processing_context(fb)
+        try:
+            from processing.gui.AlgorithmExecutor import execute as _exec_alg
+        except ImportError:
+            _exec_alg = None
+        if _exec_alg is not None:
+            ok, results = _exec_alg(alg, params, context=ctx, feedback=fb)
+        else:
+            results, ok = alg.run(params, ctx, fb)
+        self._finish_execution(bool(ok), results, alg, ctx, fb, params, out_dir)
+        return bool(ok), results
+
     def _on_run_clicked(self):
         out_dir = self.txt_out_dir.text().strip()
         if not out_dir:
@@ -1132,53 +1218,51 @@ class GemapContextualExecutionDialog(QDialog):
         QApplication.processEvents()
 
         fb = _ContextualGuiFeedback(self.pbar, self.txt_log)
+        ctx = self._create_processing_context(fb)
         self._active_feedback = fb
+        self._active_ctx = ctx
+        self._active_alg = alg
+        self._active_params = params
+        self._active_out_dir = out_dir
         fb.pushInfo(f"Iniciando {alg.displayName()}...")
 
+        # Execução assíncrona via QgsProcessingAlgRunnerTask (não congela o QGIS)
+        tm = QgsApplication.taskManager()
+        if tm is not None and QgsProcessingAlgRunnerTask is not None:
+            try:
+                task = QgsProcessingAlgRunnerTask(alg, params, ctx, fb)
+                self._active_task = task
+
+                def _on_done(successful, results_dict):
+                    self._finish_execution(
+                        bool(successful),
+                        results_dict,
+                        alg,
+                        ctx,
+                        fb,
+                        params,
+                        out_dir,
+                    )
+
+                task.executed.connect(_on_done)
+                tm.addTask(task)
+                return
+            except Exception as exc_async:
+                fb.pushWarning(f"Fallback para execução síncrona ({exc_async}).")
+
+        # Fallback síncrono limpo (sem dupla execução em caso de erro interno do algoritmo)
         ok = False
         results = {}
         try:
             try:
-                from processing.tools import dataobjects
-                ctx = dataobjects.createContext(fb)
-            except Exception:
-                ctx = QgsProcessingContext()
-                ctx.setProject(QgsProject.instance())
-                ctx.setFeedback(fb)
-
-            try:
                 from processing.gui.AlgorithmExecutor import execute as _exec_alg
+            except ImportError:
+                _exec_alg = None
+            if _exec_alg is not None:
                 ok, results = _exec_alg(alg, params, context=ctx, feedback=fb)
-            except Exception:
+            else:
                 results, ok = alg.run(params, ctx, fb)
-
-            if ok and not self.group_outputs:
-                try:
-                    from processing.gui.Postprocessing import handleAlgorithmResults
-                    handleAlgorithmResults(alg, ctx, fb, params)
-                except Exception:
-                    pass
         except Exception as exc:
             fb.reportError(str(exc))
             ok = False
-        finally:
-            self._running = False
-            self._active_feedback = None
-            self.btn_classic.setEnabled(True)
-            self._update_run_button_state()
-
-        if ok:
-            self.last_results = results
-            self.last_output_dir = out_dir
-            self.pbar.setValue(100)
-            fb.pushInfo(f"Processamento concluído com sucesso! Saídas gravadas em: {out_dir}")
-            self.btn_open_folder.setVisible(True)
-            self.btn_cancel.setText("Fechar")
-            if self.iface and self.iface.messageBar():
-                mb = self.iface.messageBar()
-                getattr(mb, "pushSuccess", mb.pushInfo)(
-                    "GEMAP SR1 v0.24.0",
-                    f"Processamento concluído. Resultados salvos em {out_dir}.",
-                )
-        else:
-            self.btn_cancel.setText("Voltar")
+        self._finish_execution(bool(ok), results, alg, ctx, fb, params, out_dir)

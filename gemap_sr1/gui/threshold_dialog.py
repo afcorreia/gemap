@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import math
 import numpy as np
 from osgeo import gdal
 from qgis.PyQt.QtCore import Qt
@@ -9,6 +10,7 @@ from qgis.PyQt.QtWidgets import (
 from qgis.PyQt.QtGui import QPainter, QColor, QPen, QBrush
 from ..core.band_stacker import (
     build_aligned_multiband_vrt,
+    compute_roi_bounds_in_raster_crs,
     discover_bands_in_source,
 )
 from ..core.qt_compat import (
@@ -18,12 +20,14 @@ from ..core.qt_compat import (
 )
 from ..core.raster_ops import (
     calc_idx,
+    convert_thermal_array_to_celsius,
     infer_metric_name_from_layer,
     normalize_raw_bands,
     otsu_thr,
     resolve_agronomic_profile_defaults,
     resolve_sensor_band_mapping,
 )
+from ..core.version import PLUGIN_TITLE
 
 
 class HistogramThresholdWidget(QFrame):
@@ -137,12 +141,20 @@ class ClassThresholdDialog(QDialog):
         manual_bounds=None,
         bands_source_path=None,
         input_mode="multiband",
+        thermal_conv_mode=None,
+        thermal_gain=1.0,
+        thermal_offset=0.0,
+        shape_layer=None,
         parent=None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("Definir Limiares de Classe — GEMAP SR1 v0.24.0")
+        self.setWindowTitle(f"Definir Limiares de Classe — {PLUGIN_TITLE}")
         self.resize(540, 350)
         self.k_std = float(k_std)
+        self.thermal_conv_mode = thermal_conv_mode
+        self.thermal_gain = float(thermal_gain)
+        self.thermal_offset = float(thermal_offset)
+        self.shape_layer = shape_layer
         self.is_simulated = False
         self.sample_label = "Índice"
         self.samples, self.mean_v, self.std_v = self._extract_samples(
@@ -164,6 +176,40 @@ class ClassThresholdDialog(QDialog):
         self.selected_k = self.k_std
         self.selected_bounds = (lo_init, hi_init)
         self._build_ui(lo_init, hi_init)
+
+    def _compute_roi_window(self, ds):
+        cols, rows = int(ds.RasterXSize), int(ds.RasterYSize)
+        if self.shape_layer is None or not hasattr(self.shape_layer, "isValid") or not self.shape_layer.isValid():
+            return 0, 0, cols, rows
+        try:
+            ext = self.shape_layer.extent()
+            vb = (ext.xMinimum(), ext.yMinimum(), ext.xMaximum(), ext.yMaximum())
+            v_wkt = self.shape_layer.crs().toWkt() if self.shape_layer.crs().isValid() else ""
+            r_wkt = ds.GetProjection() or ""
+            xmin, ymin, xmax, ymax = compute_roi_bounds_in_raster_crs(vb, v_wkt, r_wkt, margin_m=0.0)
+            gt = ds.GetGeoTransform()
+            if gt and gt[1] != 0 and gt[5] != 0:
+                c0 = max(0, min(cols - 1, int(math.floor((xmin - gt[0]) / gt[1]))))
+                c1 = max(c0 + 1, min(cols, int(math.ceil((xmax - gt[0]) / gt[1]))))
+                r0 = max(0, min(rows - 1, int(math.floor((ymax - gt[3]) / gt[5]))))
+                r1 = max(r0 + 1, min(rows, int(math.ceil((ymin - gt[3]) / gt[5]))))
+                if (c1 - c0) >= 2 and (r1 - r0) >= 2:
+                    return c0, r0, c1 - c0, r1 - r0
+        except Exception:
+            pass
+        return 0, 0, cols, rows
+
+    def _infer_thermal_mode(self, raw_vals):
+        if self.thermal_conv_mode is not None:
+            return int(self.thermal_conv_mode)
+        if raw_vals.size == 0:
+            return 0
+        med_v = float(np.nanmedian(raw_vals))
+        if med_v > 20000.0:
+            return 1  # Centikelvin DJI
+        if 2000.0 < med_v <= 5000.0:
+            return 2  # Decikelvin
+        return 0
 
     def _extract_samples(
         self,
@@ -244,13 +290,14 @@ class ClassThresholdDialog(QDialog):
                 src = rlayer.dataProvider().dataSourceUri().split("|")[0]
                 ds = gdal.Open(src)
                 if ds is not None:
-                    bx = max(1, min(1024, ds.RasterXSize))
-                    by = max(1, min(1024, ds.RasterYSize))
+                    rx, ry, rw, rh = self._compute_roi_window(ds)
+                    bx = max(1, min(1024, rw))
+                    by = max(1, min(1024, rh))
                     nbands = ds.RasterCount
 
                     if input_mode == "precomputed_index":
                         b1 = ds.GetRasterBand(1)
-                        arr1 = b1.ReadAsArray(buf_xsize=bx, buf_ysize=by).astype(np.float32)
+                        arr1 = b1.ReadAsArray(rx, ry, rw, rh, bx, by).astype(np.float32)
                         nd1 = b1.GetNoDataValue()
                         ds = None
                         if nd1 is not None:
@@ -272,7 +319,7 @@ class ClassThresholdDialog(QDialog):
                         for lbl, bnum in [("R", br), ("G", bg), ("B", bb), ("NIR", bnir), ("RE", bre)]:
                             if 1 <= bnum <= nbands:
                                 band = ds.GetRasterBand(bnum)
-                                arr = band.ReadAsArray(buf_xsize=bx, buf_ysize=by).astype(np.float32)
+                                arr = band.ReadAsArray(rx, ry, rw, rh, bx, by).astype(np.float32)
                                 nd = band.GetNoDataValue()
                                 if nd is not None:
                                     arr = np.where(arr == nd, np.nan, arr)
@@ -296,17 +343,24 @@ class ClassThresholdDialog(QDialog):
                             ds = None
                             return v, float(np.mean(v)), max(1e-4, float(np.std(v)))
 
-                    # Raster de 1 banda (índice pronto ou ortomosaico termal)
+                    # Raster de 1 banda (índice pronto ou ortomosaico termal — converte DN bruto para °C!)
                     b1 = ds.GetRasterBand(1)
-                    arr1 = b1.ReadAsArray(buf_xsize=bx, buf_ysize=by).astype(np.float32)
+                    arr1 = b1.ReadAsArray(rx, ry, rw, rh, bx, by).astype(np.float32)
                     nd1 = b1.GetNoDataValue()
                     ds = None
                     if nd1 is not None:
                         arr1 = np.where(arr1 == nd1, np.nan, arr1)
                     arr1 = np.where(arr1 <= -9000, np.nan, arr1)
+                    if int(profile_code) == 8:
+                        arr1 = np.where(arr1 == 0.0, np.nan, arr1)
+                        fin_raw = arr1[np.isfinite(arr1)]
+                        t_mode = self._infer_thermal_mode(fin_raw)
+                        arr1 = convert_thermal_array_to_celsius(
+                            arr1, t_mode, self.thermal_gain, self.thermal_offset
+                        )
                     v1 = arr1[np.isfinite(arr1)]
                     if v1.size > 0:
-                        self.sample_label = "Termal / Banda 1" if int(profile_code) == 8 else infer_metric_name_from_layer(rlayer.name())
+                        self.sample_label = "Temperatura (°C)" if int(profile_code) == 8 else infer_metric_name_from_layer(rlayer.name())
                         return v1, float(np.mean(v1)), max(1e-4, float(np.std(v1)))
             except Exception:
                 ds = None

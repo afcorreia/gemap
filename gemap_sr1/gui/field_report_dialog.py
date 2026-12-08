@@ -1,53 +1,116 @@
 # -*- coding: utf-8 -*-
-import datetime
 import os
-from xml.sax.saxutils import escape as _esc
 from qgis.PyQt.QtCore import Qt, QUrl
 from qgis.PyQt.QtWidgets import (
-    QCheckBox, QMessageBox,
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QFrame, QTableWidget, QTableWidgetItem,
-    QScrollArea, QTabWidget, QWidget
+    QAbstractItemView,
+    QCheckBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
-from qgis.PyQt.QtGui import QColor, QPixmap, QDesktopServices
-from ..core.pdf_exporter import PdfReportMetadataDialog, export_html_to_pdf, build_metadata_html_block
+from qgis.PyQt.QtGui import QColor, QDesktopServices, QPixmap
+from ..core.cartographic_layout import (
+    export_bundle_to_cartographic_pdf,
+    open_bundle_in_qgis_composer,
+)
+from ..core.pdf_exporter import PdfReportMetadataDialog
 from ..core.qt_compat import exec_dialog
-from ..core.raster_ops import parse_layer_index_and_date
-from ..core.exporters import sanitize_filename_token
+from ..core.report_bundle import (
+    build_clean_report_stem,
+    create_report_bundle,
+    save_report_bundle_json,
+)
+from ..core.version import PLUGIN_TITLE
 
 
 class RelatorioTalhoesDialog(QDialog):
-    """Painel interativo para Análise Estatística de Talhões e Séries Temporais."""
+    """Painel interativo para Análise Estatística de Talhões e Séries Temporais
+    com exportação nativa para PDF Cartográfico (QgsPrintLayout) + JSON canônico."""
 
-    def __init__(self, mode_code, results_list, chart_paths, out_dir, out_xlsx, plugin_dir, parent=None):
+    def __init__(
+        self,
+        mode_code,
+        results_list,
+        chart_paths,
+        out_dir,
+        out_xlsx,
+        plugin_dir,
+        parent=None,
+        report_bundle=None,
+        json_path="",
+        vector_layer=None,
+        raster_layer=None,
+        iface=None,
+        on_export_xlsx=None,
+        on_export_r=None,
+    ):
         super().__init__(parent)
         self.mode_code = mode_code
         self.results_list = results_list or []
-        self.chart_paths = chart_paths or []
-        self.out_dir = out_dir
-        self.out_xlsx = out_xlsx
+        self.chart_items = self._normalize_charts(chart_paths)
+        self.chart_paths = [c["path"] for c in self.chart_items]
+        self.out_dir = out_dir or os.getcwd()
+        self.out_xlsx = out_xlsx or ""
+        self.json_path = json_path or ""
         self.plugin_dir = plugin_dir
+        self.vector_layer = vector_layer
+        self.raster_layer = raster_layer
+        self.iface = iface
+        self.on_export_xlsx = on_export_xlsx
+        self.on_export_r = on_export_r
         if mode_code == 0:
             mode_lbl = "Dentro de Cada Talhão"
+            scope = "TALHOES"
         elif mode_code == 1:
             mode_lbl = "Comparação Entre Talhões (Sem ANOVA)"
+            scope = "TALHOES"
         else:
             mode_lbl = "Análise de Série Temporal (Multi-Datas)"
-        self.setWindowTitle(f"GEMAP SR1 v0.24.0 — Análise de Talhões ({mode_lbl})")
-        self.resize(980, 730)
+            scope = "SERIE_TEMPORAL"
+
+        self.report_bundle = report_bundle or create_report_bundle(
+            scope=scope,
+            index_name=os.path.basename(self.json_path or self.out_xlsx or "INDICE"),
+            date_tag="",
+            results=self.results_list,
+            chart_items=self.chart_items,
+        )
+        self.setWindowTitle(f"{PLUGIN_TITLE} — Análise de Talhões ({mode_lbl})")
+        self.resize(1000, 740)
         self._build_ui(mode_lbl)
 
+    @staticmethod
+    def _normalize_charts(chart_paths):
+        out = []
+        for it in (chart_paths or []):
+            if isinstance(it, dict) and it.get("path"):
+                out.append(dict(it))
+            elif isinstance(it, str) and it:
+                out.append({"path": it, "variable": "", "field_label": ""})
+        return out
+
     def _find_logo(self):
-        for rel in (
-            os.path.join("resources", "agro_m1.png"),
-            os.path.join("resources", "icon.png"),
-            "agro_m1.png",
-            "icon.png",
-        ):
+        for rel in (os.path.join("resources", "icon.png"), "icon.png"):
             p = os.path.join(self.plugin_dir, rel)
             if os.path.exists(p):
                 return p
         return None
+
+    @staticmethod
+    def _make_readonly_table(rows, cols, headers):
+        tbl = QTableWidget(rows, cols)
+        tbl.setHorizontalHeaderLabels(headers)
+        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        return tbl
 
     def _build_ui(self, mode_lbl):
         lay = QVBoxLayout(self)
@@ -62,17 +125,20 @@ class RelatorioTalhoesDialog(QDialog):
         if logo_file:
             lbl_logo = QLabel()
             pm = QPixmap(logo_file).scaled(
-                135, 58, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+                54, 54, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
             )
             lbl_logo.setPixmap(pm)
-            lbl_logo.setStyleSheet("background-color: #FFFFFF; border-radius: 4px; padding: 3px;")
+            lbl_logo.setStyleSheet("background-color: #FFFFFF; border-radius: 4px; padding: 2px;")
             hlay.addWidget(lbl_logo)
 
         tbox = QVBoxLayout()
-        t1 = QLabel(f"Análise Estatística de Talhões — {mode_lbl} (v0.24.0)")
-        t1.setStyleSheet("color: #FFFFFF; font-weight: bold; font-size: 11.5pt;")
-        t2 = QLabel(f"Planilha (.xlsx): {self.out_xlsx}")
-        t2.setStyleSheet("color: #E8EAF6; font-size: 9pt;")
+        t1 = QLabel(f"Análise de Talhões / Séries — {mode_lbl} ({PLUGIN_TITLE})")
+        t1.setStyleSheet("color: #FFFFFF; font-weight: bold; font-size: 11.5pt; border: none;")
+        sub_txt = f"JSON Canônico: {self.json_path}" if self.json_path else f"Pasta de Saída: {self.out_dir}"
+        if self.out_xlsx and os.path.exists(self.out_xlsx):
+            sub_txt += f"  |  XLSX: {os.path.basename(self.out_xlsx)}"
+        t2 = QLabel(sub_txt)
+        t2.setStyleSheet("color: #E8EAF6; font-size: 8.6pt; border: none;")
         tbox.addWidget(t1)
         tbox.addWidget(t2)
         hlay.addLayout(tbox, 1)
@@ -88,18 +154,21 @@ class RelatorioTalhoesDialog(QDialog):
             lbl_a.setStyleSheet("font-weight: bold;")
             t1_lay.addWidget(lbl_a)
 
-            tbl = QTableWidget(len(self.results_list), 13)
-            tbl.setHorizontalHeaderLabels([
-                "PDF", "Talhão", "Variável", "N", "Média", "Mediana", "DP", "CV (%)", "IQR",
-                "IUD (%)", "Shapiro p", "Zonas (B / M / A %)", "Corr. Espacial (X / Y)"
-            ])
+            tbl = self._make_readonly_table(
+                len(self.results_list),
+                13,
+                [
+                    "PDF", "Talhão", "Variável", "N", "Média", "Mediana", "DP", "CV (%)", "IQR",
+                    "IUD (%)", "Shapiro p", "Zonas (B / M / A %)", "Corr. Espacial (X / Y)",
+                ],
+            )
             for ri, r in enumerate(self.results_list):
                 chk = QCheckBox()
                 chk.setChecked(True)
                 self._item_checks.append((chk, r))
                 tbl.setCellWidget(ri, 0, chk)
-                zones_s = f"{r['pct_baixo']:.1f}% / {r['pct_medio']:.1f}% / {r['pct_alto']:.1f}%".replace(".", ",")
-                corr_s = f"rX={r['r_x']:.2f} | rY={r['r_y']:.2f}".replace(".", ",")
+                zones_s = f"{r.get('pct_baixo', 0.0):.1f}% / {r.get('pct_medio', 0.0):.1f}% / {r.get('pct_alto', 0.0):.1f}%".replace(".", ",")
+                corr_s = f"rX={r.get('r_x', 0.0):.2f} | rY={r.get('r_y', 0.0):.2f}".replace(".", ",")
                 vals = [
                     str(r.get("field_label", "Talhão")),
                     str(r["variable"]),
@@ -117,9 +186,7 @@ class RelatorioTalhoesDialog(QDialog):
                 for ci, sv in enumerate(vals, start=1):
                     it = QTableWidgetItem(sv)
                     if ci == 1:
-                        fb = it.font()
-                        fb.setBold(True)
-                        it.setFont(fb)
+                        fb = it.font(); fb.setBold(True); it.setFont(fb)
                     tbl.setItem(ri, ci, it)
             tbl.resizeColumnsToContents()
             t1_lay.addWidget(tbl)
@@ -128,10 +195,11 @@ class RelatorioTalhoesDialog(QDialog):
             lbl_ts.setStyleSheet("font-weight: bold;")
             t1_lay.addWidget(lbl_ts)
 
-            tbl_ts = QTableWidget(len(self.results_list), 8)
-            tbl_ts.setHorizontalHeaderLabels([
-                "PDF", "Variável", "Datas", "Unidades", "Estatística", "p_valor", "AACVV Média", "Variação Total (%)"
-            ])
+            tbl_ts = self._make_readonly_table(
+                len(self.results_list),
+                8,
+                ["PDF", "Variável", "Datas", "Unidades", "Estatística", "p_valor", "AACVV Média", "Variação Total (%)"],
+            )
             for ri, r in enumerate(self.results_list):
                 chk = QCheckBox()
                 chk.setChecked(True)
@@ -163,10 +231,11 @@ class RelatorioTalhoesDialog(QDialog):
             lbl_g.setStyleSheet("font-weight: bold;")
             t1_lay.addWidget(lbl_g)
 
-            tbl_g = QTableWidget(len(self.results_list), 7)
-            tbl_g.setHorizontalHeaderLabels([
-                "PDF", "Variável", "Coluna Talhão", "Nº Talhões", "Teste Aplicado", "Estatística", "p_valor"
-            ])
+            tbl_g = self._make_readonly_table(
+                len(self.results_list),
+                7,
+                ["PDF", "Variável", "Coluna Talhão", "Nº Talhões", "Teste Aplicado", "Estatística", "p_valor"],
+            )
             for ri, r in enumerate(self.results_list):
                 chk = QCheckBox()
                 chk.setChecked(True)
@@ -187,9 +256,7 @@ class RelatorioTalhoesDialog(QDialog):
                     if is_sig:
                         it.setBackground(QColor("#E8F5E9"))
                         it.setForeground(QColor("#1B5E20"))
-                        fb = it.font()
-                        fb.setBold(True)
-                        it.setFont(fb)
+                        fb = it.font(); fb.setBold(True); it.setFont(fb)
                     tbl_g.setItem(ri, ci, it)
             tbl_g.resizeColumnsToContents()
             t1_lay.addWidget(tbl_g)
@@ -200,16 +267,16 @@ class RelatorioTalhoesDialog(QDialog):
 
             det_rows = []
             for r in self.results_list:
-                for g_nm in r["sorted_groups"]:
-                    gs = r["group_stats"][g_nm]
+                gstats = r.get("group_stats") or {}
+                for g_nm in r.get("sorted_groups", []):
+                    gs = gstats.get(g_nm, {})
                     det_rows.append((
-                        r["variable"], g_nm, gs["n"], gs["mean"], gs["sd"],
-                        gs["median"], gs["iqr"], r["letters"][g_nm]
+                        r["variable"], g_nm, gs.get("n", 0), gs.get("mean", 0.0), gs.get("sd", 0.0),
+                        gs.get("median", 0.0), gs.get("iqr", 0.0), r["letters"].get(g_nm, "-")
                     ))
-            tbl_d = QTableWidget(len(det_rows), 8)
-            tbl_d.setHorizontalHeaderLabels([
-                "Variável", "Talhão", "N", "Média", "DP", "Mediana", "IQR", "Grupo"
-            ])
+            tbl_d = self._make_readonly_table(
+                len(det_rows), 8, ["Variável", "Talhão", "N", "Média", "DP", "Mediana", "IQR", "Grupo"]
+            )
             for ri, (vn, gn, ng, mv, sdv, mdv, iqv, let) in enumerate(det_rows):
                 row_s = [
                     str(vn), str(gn), str(ng),
@@ -222,9 +289,7 @@ class RelatorioTalhoesDialog(QDialog):
                 for ci, sv in enumerate(row_s):
                     it = QTableWidgetItem(sv)
                     if ci == 7:
-                        fb = it.font()
-                        fb.setBold(True)
-                        it.setFont(fb)
+                        fb = it.font(); fb.setBold(True); it.setFont(fb)
                     tbl_d.setItem(ri, ci, it)
             tbl_d.resizeColumnsToContents()
             t1_lay.addWidget(tbl_d)
@@ -253,110 +318,117 @@ class RelatorioTalhoesDialog(QDialog):
         lay.addWidget(tabs, 1)
 
         btn_row = QHBoxLayout()
-        btn_open_dir = QPushButton("Abrir Pasta de Resultados")
-        btn_open_dir.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.out_dir))
-        )
-        btn_pdf = QPushButton("Exportar Relatório em PDF")
+        btn_open_dir = QPushButton("Abrir Pasta")
+        btn_open_dir.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.out_dir)))
+        btn_row.addWidget(btn_open_dir)
+
+        btn_pdf = QPushButton("Exportar PDF Cartográfico (300 DPI)")
         btn_pdf.setStyleSheet(
             "QPushButton { background-color: #B0284B; color: #FFFFFF; font-weight: bold; "
-            "border-radius: 4px; padding: 5px 12px; }"
+            "border-radius: 4px; padding: 6px 14px; }"
         )
         btn_pdf.clicked.connect(self._export_pdf)
-        btn_ok = QPushButton("Fechar Análise")
-        btn_ok.clicked.connect(self.close)
-        btn_row.addWidget(btn_open_dir)
         btn_row.addWidget(btn_pdf)
+
+        btn_comp = QPushButton("Abrir no Compositor do QGIS")
+        btn_comp.clicked.connect(self._open_in_composer)
+        btn_row.addWidget(btn_comp)
+
+        if callable(self.on_export_xlsx):
+            btn_x = QPushButton("Salvar .xlsx (Opcional)")
+            btn_x.clicked.connect(self._trigger_optional_xlsx)
+            btn_row.addWidget(btn_x)
+        if callable(self.on_export_r):
+            btn_r = QPushButton("Salvar Script .R (Opcional)")
+            btn_r.clicked.connect(self._trigger_optional_r)
+            btn_row.addWidget(btn_r)
+
         btn_row.addStretch()
+        btn_ok = QPushButton("Fechar")
+        btn_ok.clicked.connect(self.close)
         btn_row.addWidget(btn_ok)
         lay.addLayout(btn_row)
 
+    def _selected_filters(self):
+        sel_items = [r for chk, r in self._item_checks if chk.isChecked()]
+        sel_vars = list({str(r.get("variable", "")) for r in sel_items})
+        sel_fields = list({str(r.get("field_label", "")) for r in sel_items}) if self.mode_code == 0 else None
+        return sel_items, sel_vars, sel_fields
+
     def _export_pdf(self):
-        selected = [r for chk, r in self._item_checks if chk.isChecked()]
-        if not selected:
+        sel_items, sel_vars, sel_fields = self._selected_filters()
+        if not sel_items:
             QMessageBox.warning(self, "GEMAP SR1", "Marque ao menos um item/variável para exportar o PDF.")
             return
-        idx_nm, dt_code = parse_layer_index_and_date(os.path.basename(self.out_xlsx or ""))
-        default_pdf_name = f"Relatorio_Estatistico_{idx_nm}_{dt_code}.pdf"
+        scope_pref = "Relatorio_Serie_Temporal" if self.mode_code == 2 else "Relatorio_Talhoes"
+        stem = build_clean_report_stem(
+            scope_pref,
+            self.report_bundle.get("index_name") or os.path.basename(self.json_path or self.out_xlsx or "INDICE"),
+            self.report_bundle.get("date_tag", ""),
+        )
         meta_dlg = PdfReportMetadataDialog(
-            default_title=f"Relatório estatístico do índice {idx_nm} da data {dt_code}",
+            default_title=f"Relatório Técnico — {self.report_bundle.get('index_name', 'INDICE')}",
             default_dir=self.out_dir,
-            default_filename=default_pdf_name,
+            default_filename=f"{stem}.pdf",
             parent=self,
         )
         if not exec_dialog(meta_dlg):
             return
 
-        selected_tokens = {sanitize_filename_token(r.get("variable"), "var") for r in selected}
-        body_sections = []
-        for r in selected:
-            vn_esc = _esc(str(r.get("variable", "")))
-            if self.mode_code == 0:
-                flbl_esc = _esc(str(r.get("field_label", "Talhão")))
-                body_sections.append(
-                    f"<h3>Talhão [{flbl_esc}] — {vn_esc} (N={int(r['N'])})</h3>"
-                    f"<p>Média: <b>{r['mean']:.4f}</b> | Mediana: <b>{r['median']:.4f}</b> | "
-                    f"DP: {r['sd']:.4f} | CV: {r['cv_pct']:.2f}% | IQR: {r['iqr']:.4f} | IUD: {r['iud_pct']:.1f}%<br>"
-                    f"Zonas: Baixo {r['pct_baixo']:.1f}% | Médio {r['pct_medio']:.1f}% | Alto {r['pct_alto']:.1f}% | "
-                    f"Corr. Espacial: rX={r['r_x']:.2f}, rY={r['r_y']:.2f}</p>"
-                )
-            elif self.mode_code == 1:
-                g_rows = "".join(
-                    f"<tr><td>{_esc(str(g))}</td><td>{int(r['group_stats'][g]['n'])}</td>"
-                    f"<td>{r['group_stats'][g]['mean']:.4f}</td>"
-                    f"<td>{r['group_stats'][g]['sd']:.4f}</td><td>{r['group_stats'][g]['median']:.4f}</td>"
-                    f"<td><b>{_esc(str(r['letters'][g]))}</b></td></tr>"
-                    for g in r.get("sorted_groups", [])
-                )
-                t_nm_esc = _esc(str(r.get("test_name", "")))
-                body_sections.append(
-                    f"<h3>Variável: {vn_esc} ({t_nm_esc}) — p={r.get('global_p', 1.0):.4f}</h3>"
-                    f"<table class='data'><tr><th>Talhão</th><th>N</th><th>Média</th><th>DP</th><th>Mediana</th><th>Grupo</th></tr>{g_rows}</table>"
-                )
-            else:
-                d_lets = r.get("date_letters", {})
-                d_rows = "".join(
-                    f"<tr><td>{_esc(str(ds_it['date_label']))}</td><td>{int(ds_it['n'])}</td>"
-                    f"<td>{ds_it['mean']:.4f}</td><td>{ds_it['sd']:.4f}</td>"
-                    f"<td>{ds_it['cv_pct']:.2f}%</td><td><b>{_esc(str(d_lets.get(ds_it['date_label'], '-')))}</b></td></tr>"
-                    for ds_it in r.get("date_summary", [])
-                )
-                body_sections.append(
-                    f"<h3>Série Temporal: {vn_esc} (Unidades={int(r.get('n_units', 0))}, Estatística={r.get('global_stat', 0.0):.3f}, p={r.get('global_p', 1.0):.4f})</h3>"
-                    f"<table class='data'><tr><th>Data</th><th>N</th><th>Média</th><th>DP</th><th>CV (%)</th><th>Grupo</th></tr>{d_rows}</table>"
-                )
+        self.report_bundle["study_metadata"] = dict(meta_dlg.metadata)
+        if self.json_path:
+            try:
+                save_report_bundle_json(self.report_bundle, self.json_path)
+            except Exception:
+                pass
 
-        imgs_html = []
-        for cp in self.chart_paths:
-            base_c = os.path.basename(cp)
-            if os.path.exists(cp) and any(f"_{tok}_" in base_c for tok in selected_tokens):
-                img_url = _esc(QUrl.fromLocalFile(cp).toString())
-                imgs_html.append(f'<p style="text-align:center;"><img src="{img_url}" width="640"/></p>')
-        if not imgs_html:
-            for cp in self.chart_paths:
-                if os.path.exists(cp):
-                    img_url = _esc(QUrl.fromLocalFile(cp).toString())
-                    imgs_html.append(f'<p style="text-align:center;"><img src="{img_url}" width="640"/></p>')
+        try:
+            _layout, out_pdf = export_bundle_to_cartographic_pdf(
+                self.report_bundle,
+                meta_dlg.out_pdf_path,
+                vector_layer=self.vector_layer,
+                raster_layer=self.raster_layer,
+                selected_vars=sel_vars,
+                selected_fields=sel_fields,
+                include_charts=True,
+                plugin_dir=self.plugin_dir,
+                dpi=300,
+            )
+            QMessageBox.information(self, "GEMAP SR1", f"PDF Cartográfico exportado com sucesso (300 DPI):\n{out_pdf}")
+        except Exception as exc:
+            QMessageBox.critical(self, "GEMAP SR1", f"Falha ao gerar PDF Cartográfico:\n{exc}")
 
-        html_doc = f"""
-        <html><head><style>
-          body {{ font-family: Arial, sans-serif; color: #222; font-size: 9pt; }}
-          h1 {{ color: #373A68; font-size: 14pt; margin-bottom: 2px; }}
-          h3 {{ color: #157006; font-size: 10.5pt; margin-top: 10px; margin-bottom: 3px; }}
-          table.data {{ width: 100%; border-collapse: collapse; margin-bottom: 8px; font-size: 8.5pt; }}
-          table.data th {{ background-color: #2E4053; color: #FFF; padding: 4px; border: 1px solid #CCC; }}
-          table.data td {{ padding: 4px; border: 1px solid #CCC; }}
-        </style></head><body>
-          <h1>Relatório estatístico do índice {_esc(idx_nm)} da data {_esc(dt_code)}</h1>
-          <p style="color:#555; font-size:8.5pt;">GEMAP SR1 v0.24.0 • Unioeste / CCA-MCR • Gerado em {datetime.datetime.now().strftime("%d/%m/%Y %H:%M")}</p>
-          {build_metadata_html_block(meta_dlg.metadata)}
-          {"".join(body_sections)}
-          <h3>Gráficos (300 DPI)</h3>
-          {"".join(imgs_html)}
-        </body></html>
-        """
-        ok_pdf = export_html_to_pdf(html_doc, meta_dlg.out_pdf_path)
-        if ok_pdf:
-            QMessageBox.information(self, "GEMAP SR1", f"PDF exportado com sucesso em:\n{meta_dlg.out_pdf_path}")
-        else:
-            QMessageBox.warning(self, "GEMAP SR1", "Não foi possível gerar o arquivo PDF.")
+    def _open_in_composer(self):
+        sel_items, sel_vars, sel_fields = self._selected_filters()
+        if not sel_items:
+            QMessageBox.warning(self, "GEMAP SR1", "Marque ao menos um item antes de abrir o Compositor.")
+            return
+        try:
+            open_bundle_in_qgis_composer(
+                self.report_bundle,
+                self.iface,
+                vector_layer=self.vector_layer,
+                raster_layer=self.raster_layer,
+                selected_vars=sel_vars,
+                selected_fields=sel_fields,
+                include_charts=True,
+                plugin_dir=self.plugin_dir,
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "GEMAP SR1", f"Falha ao abrir no Compositor do QGIS:\n{exc}")
+
+    def _trigger_optional_xlsx(self):
+        try:
+            p = self.on_export_xlsx()
+            if p:
+                QMessageBox.information(self, "GEMAP SR1", f"Planilha .xlsx salva em:\n{p}")
+        except Exception as exc:
+            QMessageBox.warning(self, "GEMAP SR1", f"Falha ao salvar .xlsx: {exc}")
+
+    def _trigger_optional_r(self):
+        try:
+            p = self.on_export_r()
+            if p:
+                QMessageBox.information(self, "GEMAP SR1", f"Script .R salvo em:\n{p}")
+        except Exception as exc:
+            QMessageBox.warning(self, "GEMAP SR1", f"Falha ao salvar .R: {exc}")

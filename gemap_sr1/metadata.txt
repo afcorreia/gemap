@@ -2,13 +2,13 @@
 name=GEMAP SR1
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
-description=Suite GEMAP SR1 Fenotipagem Agricola, Termal DJI e Estatistica
-version=0.24.0
-author=Prof. Arlindo Fabricio Correia - GEMAP / Unioeste
+description=Suite GEMAP SR1 Fenotipagem Agricola, Delineamentos Experimentais, Talhoes, Termal DJI e PDF Cartografico
+version=0.30.0
+author=Prof. Dr. Arlindo Fabricio Correia - GEMAP / Unioeste
 email=arlindo.correia@unioeste.br
-about=Versao 0.24.0 (QGIS 3.34 LTR e 4.x | DOI: 10.5281/zenodo.24841165): Assistente de Execucao Contextual (Opcao A) exibindo apenas opcoes compativeis com a fonte, bandas fisicas reais, sensor e perfil agronomico; calculo estrito somente das variaveis/indices efetivamente marcados (02A/02B/02C); isolamento completo entre drones (WebODM/Metashape/Mavic 3M) e ajustes Sentinel-2 (BOA/SCL); Inspetor Pre-Voo, ferramenta 02D para indices prontos, subpastas padronizadas e agrupamento automatico no topo do QGIS. Desenvolvido pelo GEMAP - Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisao (CCA / Unioeste).
+about=Versao 0.30.0 (QGIS 3.34 LTR e 4.x | DOI: 10.5281/zenodo.24841165): Motor GeoTIFF tiled/BigTIFF com execucao assincrona (QgsProcessingAlgRunnerTask) e estatistica zonal vetorizada; Editor Interativo 1D de Croqui Experimental e Talhoes Comerciais (renomeacao de tratamentos, matriz 2D, colagem do Excel Ctrl+V, casualizacao com semente e calculo de Area_ha); Novos delineamentos nativos em Python: Quadrado Latino (DQL), Fatorial Duplo (A x B em DIC/DBC) e Parcelas Subdivididas (Split-Plot em DIC/DBC com aproximacao de Satterthwaite), mais Bartlett, Levene e Tukey-Kramer; Produto Unico de Relatorio em JSON canonico + PDF Cartografico Multipaginas 300 DPI via QgsPrintLayout nativo (com abertura no Compositor de Impressao do QGIS); planilhas .xlsx e scripts .R/ExpDes.pt mantidos como exportacoes opcionais. Desenvolvido pelo GEMAP - Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisao (CCA / Unioeste).
 hasProcessingProvider=yes
-tags=agronomia,drone,webodm,metashape,sentinel2,copernicus,mandioca,termal,daninhas,gemap,parcelas,talhoes,series_temporais,aacvv,pdf,xlsx,ddmmaa
+tags=agronomia,drone,webodm,metashape,sentinel2,copernicus,mandioca,termal,daninhas,gemap,parcelas,talhoes,dql,fatorial,splitplot,croqui,series_temporais,aacvv,json,pdf_cartografico,qgsprintlayout
 homepage=https://github.com/afcorreia/gemap
 tracker=https://github.com/afcorreia/gemap/issues
 repository=https://github.com/afcorreia/gemap
@@ -19,6 +19,7 @@ icon=resources/icon.png
 experimental=False
 deprecated=False
 changelog=
+    0.30.0 - Arquitetura v0.30.0: GeoTIFF tiled/BigTIFF + overviews, execucao assincrona via QgsProcessingAlgRunnerTask, area geodesica em EPSG:4326 e extracao zonal O(N) via scipy.ndimage.find_objects; Editor Interativo 1D de Croqui Experimental e Talhoes Comerciais (matriz 2D, renomeacao, colagem Excel Ctrl+V, modo Talhao sem Tratamento e correcao 01C para poligono unico); Novos delineamentos nativos: Quadrado Latino (DQL), Fatorial Duplo (A x B em DIC/DBC) e Parcelas Subdivididas (Split-Plot com Satterthwaite 1946), alem de Bartlett/Levene e Tukey-Kramer; Produto Unico de Relatorio em JSON canonico (Schema 1.0) + PDF Cartografico Multipaginas 300 DPI via QgsPrintLayout nativo com abertura no Compositor de Impressao do QGIS; .xlsx e .R como exportacoes opcionais (desativadas por padrao); atualizacao integral da equipe GEMAP com nomes oficiais do ORCID.
     0.24.0 - Integracao oficial GitHub + Zenodo (DOI: 10.5281/zenodo.24841165), registro da equipe GEMAP (ORCIDs de liderancas e equipes de Pos-Graduacao e Graduacao em Agronomia) e documentacao metodologica/operacional completa.
     0.23.0 - Assistente de Execucao Contextual (Opcao A), calculo estrito apenas das opcoes marcadas (02A/02B/02C) e isolamento total entre sensores de drone e ajustes Sentinel-2 (BOA/SCL).
     0.22.0 - Inspetor Pre-Voo (SRC, GSD/densidade, radiometria e nuvens SCL), suporte a bandas individuais/Sentinel-2 (.SAFE/.zip via GDAL VRT + BOA -1000), ferramenta 02D para indices ja processados, subpastas padronizadas e agrupamento sem conflito no topo do QGIS com GPKG multi-tabela.
