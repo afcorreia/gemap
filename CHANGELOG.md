@@ -4,6 +4,25 @@ Todas as mudanças relevantes deste complemento são registradas neste arquivo, 
 
 ---
 
+## [0.40.0] — 2026-12-09
+
+### Adicionado
+- **Separação de `Responsável Técnico` e `Instituição de Pesquisa`** (`core/report_bundle.py`, `core/pdf_exporter.py`, `gui/stats_execution_dialog.py`, `gui/report_dialog.py`, `gui/field_report_dialog.py` e `processing/algorithms.py` `03B`/`03C`/`03D`): dois campos independentes (`STUDY_RESPONSIBLE` e `STUDY_INSTITUTION`) persistidos no projeto QGIS (`.qgz`) e no manifesto `.json` (com migração automática de entradas multilinhas legadas), exibidos separadamente na **Página 1 (`DESCRIÇÃO DO ESTUDO`)** e no cabeçalho técnico da **Página 2** do relatório cartográfico.
+- **Ficha Técnica Dinâmica de Cada Índice no Quadro `LEGENDA`** (`core/workflow_specs.py` e `core/cartographic_layout.py`): catálogo completo (`INDEX_TECHNICAL_CATALOG` / `resolve_index_technical_info`) exibindo dinamicamente **nome técnico, fórmula matemática, base lógica agronômica e referência bibliográfica** do índice correspondente à prancha — cobrindo todos os **13 índices espectrais** (`NGRDI`, `VARI`, `GLI`, `EXG`, `EXGR`, `BI`, `NDVI`, `GNDVI`, `OSAVI`, `SAVI`, `MSAVI`, `NDRE`, `CIRE`), **Termografia (`Temp °C`)**, **`CWSI`**, **Plantas Daninhas**, **`FCV%`**, **`CHM`** e **`LAI`**, com fallback informativo para rasters externos (`02D`).
+- **Rótulos Transparentes com Halo Tipográfico, Orientação Automática e Formato Contextual Compacto** (`core/vector_ops.py` e `core/raster_ops.py`):
+  - Substituição da caixa branca opaca por **halo branco translúcido fino** (`0,68 mm` / `88%` de opacidade sobre texto `#111111`), mantendo o mapa do índice totalmente visível ao fundo.
+  - Cálculo das dimensões reais da parcela via **`orientedMinimumBoundingBox()`** com **rotação automática paralela ao eixo longitudinal** (`[-90°, +90°)`, sempre no sentido de leitura) em parcelas inclinadas/alongadas, garantindo exibição integral de 100% dos rótulos sem sobreposição nem omissão pelo motor PAL (`OverPoint`, `displayAll=True`, `AlwaysShow=True`, `AllowOverlapIfRequired`).
+  - Identificação contextual + classes compactas: `Tratamento • Bloco (Média)` (ou `Fator_A×Fator_B • Bloco` em Fatorial/Split-Plot e `Tratamento • L1-C2` em DQL) em experimentos, e `<Nome do Talhão> (Média)` em talhões comerciais, seguidos de `A:XX% M:XX% B:XX%` (atualizando automaticamente mesmo camadas vetoriais processadas em versões anteriores).
+
+### Alterado
+- **Grade de Coordenadas da Prancha Cartográfica (`Página 1`)**: exibida exclusivamente nas bordas **Inferior (horizontal)** e **Direita (vertical)** com traços externos (`ExteriorTicks`), fonte reduzida para **`6,5 pt` (`DejaVu Sans`)** e **0 casas decimais** (metros inteiros em SRC projetado e `DMS` inteiro em SRC geográfico).
+- **Padronização Tipográfica e Limpeza Visual do Quadro `LEGENDA` e Barra de Escala**: todos os níveis de `QgsLegendStyle` (`LEGENDA` `8,2 pt` negrito `#373A68`, camada `7,4 pt` e itens `7,2 pt`) e barra de escala (`7,0 pt`) unificados em `DejaVu Sans`; remoção automática do subitem redundante `Banda 1 (Gray)` em rasters pseudocor, títulos diferenciados entre contorno de parcelas/talhões e raster do índice, e escala da rampa de cores formatada em **3 casas decimais**.
+
+### Corrigido
+- **Cabeçalhos de Tabelas Vetoriais (`QgsLayoutItemTextTable`) no QGIS 4**: substituição da chamada inexistente `setHeaderBackgroundColor` por `QgsLayoutTableStyle` em `CellStyleGroup.HeaderRow` (`#373A68` com texto branco em negrito e linhas pares `#F8FAFC`), garantindo contraste nítido nas páginas 2..N do laudo.
+
+---
+
 ## [0.30.0] — 2026-12-08
 
 ### Adicionado

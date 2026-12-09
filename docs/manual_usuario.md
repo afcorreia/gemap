@@ -1,4 +1,4 @@
-# Manual do Usuário — GEMAP SR1 (v0.30.0)
+# Manual do Usuário — GEMAP SR1 (v0.40.0)
 
 Este manual descreve o fluxo operacional completo do complemento **GEMAP SR1** no QGIS 3.34 LTR+ e QGIS 4.x, desde a preparação das imagens e edição do croqui/talhões (`1A–1D`) até a geração do produto único **JSON canônico + PDF Cartográfico Multipáginas (300 DPI)** (com exportações `.xlsx` e `.R` opcionais).
 
@@ -125,7 +125,7 @@ Na Árvore de Camadas do QGIS, um grupo exclusivo **`GEMAP SR1 — DD/MM/AA (...
 | `Dan_Area_m2` | Real (m²) | Área total infestada por plantas daninhas na parcela (`02C`). |
 | `Dan_Pct` | Real (%) | Percentual da área da parcela ocupada por plantas daninhas (`02C`). |
 | `Label_X`, `Label_Y` | Real | Coordenadas do centroide interno (`pointOnSurface`) usadas para posicionamento limpo do rótulo. |
-| `Rotulo` | Texto | Rótulo multilinhas pronto para mapa temático (valores formatados com vírgula decimal PT-BR). |
+| `Rotulo` | Texto | Rótulo compacto com identificação contextual (`Tratamento • Bloco` ou `Talhão`), média e classes `A/M/B` (com vírgula decimal PT-BR). |
 
 ---
 
@@ -140,5 +140,6 @@ Na Árvore de Camadas do QGIS, um grupo exclusivo **`GEMAP SR1 — DD/MM/AA (...
 - **3C — Séries Temporais Multi-Datas (`03D`):** aponte para a pasta ou selecione os arquivos `.gpkg` de 2 ou mais datas (lê automaticamente tanto `.gpkg` individuais antigos quanto os GeoPackages multi-tabela `Vetores/GEMAP_<DDMMAA>.gpkg`). Calcula evolução por data, taxa diária ($\Delta/\text{dia}$), testes pareados (*t*/Wilcoxon) ou Friedman e **AACVV** (com ANOVA DIC/DBC da AACVV quando houver coluna `Tratamento` válida).
 - **Produto Único de Relatório (`JSON + PDF Cartográfico 300 DPI`):**
   - Toda execução grava o manifesto **`Relatorio_*.json` (Schema 1.0)** com proveniência `SHA-256` e resultados auditáveis.
-  - No painel interativo (ou automaticamente marcando a opção), clique em **"Exportar PDF Cartográfico (300 DPI)"** para gerar um laudo multipáginas nativo via `QgsPrintLayout` (Página 1 A4 Paisagem com mapa temático, grade de coordenadas, seta norte, escala métrica, legenda e carimbo GEMAP/Unioeste; Páginas 2..N A4 Retrato com tabelas vetoriais e gráficos 300 DPI) ou em **"Abrir no Compositor de Impressão do QGIS"** para personalização visual fina.
+  - Nas opções do relatório (Assistente `3A/3B/3C`, algoritmos `03B/03C/03D`, painéis interativos e diálogo PDF), preencha separadamente o **Responsável Técnico** e a **Instituição de Pesquisa** (salvos automaticamente no projeto `.qgz` e no manifesto `.json`).
+  - No painel interativo (ou automaticamente marcando a opção), clique em **"Exportar PDF Cartográfico (300 DPI)"** para gerar um laudo multipáginas nativo via `QgsPrintLayout`: **Página 1 A4 Paisagem** com mapa temático, rótulos transparentes com halo fino e rotação automática em parcelas inclinadas (`Tratamento • Bloco` ou `Talhão` + média + classes `A/M/B`), grade inferior/direita vertical (`6,5 pt`, sem decimais), seta norte, escala métrica, legenda limpa (`DejaVu Sans`, sem `Banda 1 (Gray)`, 3 casas decimais) acompanhada de **ficha técnica explicando a fórmula e a base lógica do índice da prancha**, descrição do estudo e selo DOI/SHA-256; **Páginas 2..N A4 Retrato** com identificação técnica completa, tabelas vetoriais e gráficos 300 DPI — ou clique em **"Abrir no Compositor de Impressão do QGIS"** para edição livre.
   - **Planilha `.xlsx` e Script `.R` (`ExpDes.pt`):** mantidos como **exportações opcionais (desativadas por padrão)** — podem ser ativadas antes da execução ou geradas sob demanda diretamente pelos botões opcionais do painel de relatório.

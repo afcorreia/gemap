@@ -17,7 +17,7 @@ from .qt_compat import (
     print_document,
 )
 from .report_bundle import load_persisted_study_metadata, save_persisted_study_metadata
-from .version import PLUGIN_TITLE
+from .version import INSTITUTION_SHORT, PLUGIN_TITLE
 
 
 class PdfReportMetadataDialog(QDialog):
@@ -73,9 +73,14 @@ class PdfReportMetadataDialog(QDialog):
         form.addRow("Cultivo:", self.txt_cultivo)
 
         self.txt_resp = QLineEdit()
-        self.txt_resp.setPlaceholderText("Ex.: Prof. Dr. Arlindo Fabrício Corrêia — GEMAP / CCA / Unioeste")
+        self.txt_resp.setPlaceholderText("Ex.: Prof. Dr. Arlindo Fabrício Corrêia / Nome do responsável técnico")
         self.txt_resp.setText(self.metadata.get("responsavel") or "")
-        form.addRow("Responsável / Instituição:", self.txt_resp)
+        form.addRow("Responsável Técnico:", self.txt_resp)
+
+        self.txt_inst = QLineEdit()
+        self.txt_inst.setPlaceholderText("Ex.: GEMAP / CCA / Unioeste — ou instituição parceira")
+        self.txt_inst.setText(self.metadata.get("instituicao") or INSTITUTION_SHORT)
+        form.addRow("Instituição de Pesquisa:", self.txt_inst)
 
         self.txt_pesquisa = QTextEdit()
         self.txt_pesquisa.setMaximumHeight(85)
@@ -136,6 +141,7 @@ class PdfReportMetadataDialog(QDialog):
             "terreno": self.txt_terreno.text().strip(),
             "cultivo": self.txt_cultivo.text().strip(),
             "responsavel": self.txt_resp.text().strip(),
+            "instituicao": self.txt_inst.text().strip(),
             "pesquisa": self.txt_pesquisa.toPlainText().strip(),
         })
         self.accept()
@@ -175,7 +181,8 @@ def build_metadata_html_block(meta):
         ("Local", _esc(meta.get("local", ""))),
         ("Terreno / Solo", _esc(meta.get("terreno", ""))),
         ("Cultivo", _esc(meta.get("cultivo", ""))),
-        ("Responsável / Instituição", _esc(meta.get("responsavel", ""))),
+        ("Responsável Técnico", _esc(meta.get("responsavel", ""))),
+        ("Instituição de Pesquisa", _esc(meta.get("instituicao", ""))),
         ("Pesquisa / Observações", pesq_html),
     ]
     rows_html = []

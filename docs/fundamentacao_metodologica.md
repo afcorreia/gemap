@@ -1,6 +1,6 @@
 # Fundamentação Metodológica e Equações — GEMAP SR1
 
-Este documento consolida as formulações matemáticas, procedimentos radiométricos e métodos estatísticos implementados no **GEMAP SR1 (v0.30.0)**, servindo de referência técnica para artigos científicos, dissertações, teses e relatórios agronômicos.
+Este documento consolida as formulações matemáticas, procedimentos radiométricos e métodos estatísticos implementados no **GEMAP SR1 (v0.40.0)**, servindo de referência técnica para artigos científicos, dissertações, teses e relatórios agronômicos.
 
 ---
 

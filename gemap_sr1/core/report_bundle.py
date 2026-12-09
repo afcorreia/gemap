@@ -10,7 +10,7 @@ import numpy as np
 
 from .qt_compat import load_project_setting, save_project_setting
 from .raster_ops import parse_layer_index_and_date
-from .version import INSTITUTION_FULL, PLUGIN_NAME, PLUGIN_VERSION, ZENODO_DOI, ZENODO_URL
+from .version import INSTITUTION_FULL, INSTITUTION_SHORT, PLUGIN_NAME, PLUGIN_VERSION, ZENODO_DOI, ZENODO_URL
 
 try:
     from qgis.core import Qgis
@@ -36,7 +36,8 @@ STUDY_META_DEFAULTS = {
     "local": "",
     "terreno": "",
     "cultivo": "",
-    "responsavel": "GEMAP — Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisão (CCA / Unioeste)",
+    "responsavel": "",
+    "instituicao": INSTITUTION_SHORT,
     "pesquisa": "",
 }
 
@@ -45,16 +46,35 @@ def load_persisted_study_metadata():
     """Carrega metadados descritivos salvos no projeto QGIS (.qgz) com fallback global."""
     saved = load_project_setting("study_metadata", default={}, scope="gemap_sr1")
     out = dict(STUDY_META_DEFAULTS)
+    has_saved_inst = False
     if isinstance(saved, dict):
         for k in out:
             if k in saved and saved[k] is not None:
                 out[k] = str(saved[k])
+                if k == "instituicao":
+                    has_saved_inst = True
+    if out.get("responsavel", "").strip() == INSTITUTION_FULL:
+        out["responsavel"] = ""
+    elif "\n" in out.get("responsavel", ""):
+        parts = [ln.strip() for ln in out["responsavel"].splitlines() if ln.strip()]
+        if parts:
+            out["responsavel"] = parts[0]
+            if (not has_saved_inst or not out.get("instituicao", "").strip()) and len(parts) > 1:
+                out["instituicao"] = " — ".join(parts[1:])
+    if not has_saved_inst:
+        out["instituicao"] = INSTITUTION_SHORT
     return out
 
 
 def save_persisted_study_metadata(meta_dict):
     """Salva metadados descritivos do estudo no projeto QGIS (.qgz) e em QSettings."""
-    clean = {k: str((meta_dict or {}).get(k, "") or "").strip() for k in STUDY_META_DEFAULTS}
+    src = meta_dict or {}
+    clean = {}
+    for k, default_v in STUDY_META_DEFAULTS.items():
+        if k in src and src[k] is not None:
+            clean[k] = str(src[k]).strip()
+        else:
+            clean[k] = str(default_v).strip()
     save_project_setting("study_metadata", clean, scope="gemap_sr1")
     return clean
 

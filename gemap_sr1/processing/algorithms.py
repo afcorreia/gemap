@@ -94,6 +94,8 @@ from ..core.raster_ops import (
 from ..core.report_bundle import (
     build_clean_report_stem,
     create_report_bundle,
+    load_persisted_study_metadata,
+    save_persisted_study_metadata,
     save_report_bundle_json,
 )
 from ..core.stats_ops import (
@@ -162,6 +164,37 @@ def _get_qgis_iface():
         return _q_iface
     except Exception:
         return None
+
+
+def _persist_study_responsible(study_resp, study_inst=""):
+    """Persiste o responsável técnico e a instituição de pesquisa (Main Thread, ex.: prepareAlgorithm)."""
+    resp = str(study_resp or "").strip()
+    inst = str(study_inst or "").strip()
+    if not resp and not inst:
+        return ""
+    try:
+        meta = load_persisted_study_metadata()
+        changed = False
+        if resp and meta.get("responsavel", "") != resp:
+            meta["responsavel"] = resp
+            changed = True
+        if inst and meta.get("instituicao", "") != inst:
+            meta["instituicao"] = inst
+            changed = True
+        if changed:
+            save_persisted_study_metadata(meta)
+    except Exception:
+        pass
+    return resp
+
+
+def _build_study_meta_override(study_resp, study_inst):
+    out = {}
+    if str(study_resp or "").strip():
+        out["responsavel"] = str(study_resp).strip()
+    if str(study_inst or "").strip():
+        out["instituicao"] = str(study_inst).strip()
+    return out or None
 
 
 def _fmt_ddmmaa_slash(d6):
@@ -2108,6 +2141,8 @@ class GemapStatisticalAnalysisAlgorithm(QgsProcessingAlgorithm):
     FACTOR_B_FIELD = "FACTOR_B_FIELD"
     ALPHA_LEVEL = "ALPHA_LEVEL"
     RESPONSE_FIELDS = "RESPONSE_FIELDS"
+    STUDY_RESPONSIBLE = "STUDY_RESPONSIBLE"
+    STUDY_INSTITUTION = "STUDY_INSTITUTION"
     SHOW_INTERACTIVE_REPORT = "SHOW_INTERACTIVE_REPORT"
     GENERATE_CHARTS = "GENERATE_CHARTS"
     AUTO_EXPORT_PDF = "AUTO_EXPORT_PDF"
@@ -2148,6 +2183,8 @@ class GemapStatisticalAnalysisAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterField(self.FACTOR_B_FIELD, "Coluna Fator B / Subparcela (Fatorial / Split-Plot)", defaultValue="Fator_B", parentLayerParameterName=self.INPUT_LAYER, optional=True))
         self.addParameter(QgsProcessingParameterEnum(self.ALPHA_LEVEL, "Nivel de Significancia (α)", ["5% (α = 0,05)", "1% (α = 0,01)"], defaultValue=0))
         self.addParameter(QgsProcessingParameterString(self.RESPONSE_FIELDS, "5. Variaveis Resposta (Vazio = Automatico)", "", optional=True))
+        self.addParameter(QgsProcessingParameterString(self.STUDY_RESPONSIBLE, "Responsavel Tecnico (Descricao do Relatorio)", "", optional=True))
+        self.addParameter(QgsProcessingParameterString(self.STUDY_INSTITUTION, "Instituicao de Pesquisa (Descricao do Relatorio)", "", optional=True))
         self.addParameter(QgsProcessingParameterBoolean(self.SHOW_INTERACTIVE_REPORT, "6. Abrir Painel de Relatorio Interativo na Tela", True))
         self.addParameter(QgsProcessingParameterBoolean(self.GENERATE_CHARTS, "7. Gerar Graficos 300 DPI", True))
         self.addParameter(QgsProcessingParameterBoolean(self.AUTO_EXPORT_PDF, "8. Gerar PDF Cartografico (300 DPI) Automaticamente", False))
@@ -2166,6 +2203,10 @@ class GemapStatisticalAnalysisAlgorithm(QgsProcessingAlgorithm):
         rl = _find_matching_raster_in_project(proj, vl=vl, parsed_idx=p_idx, img_date=p_dt)
         self._last_raster_layer = rl
         self._last_raster_id = rl.id() if (rl is not None and rl.isValid()) else None
+        _persist_study_responsible(
+            self.parameterAsString(parameters, self.STUDY_RESPONSIBLE, context),
+            self.parameterAsString(parameters, self.STUDY_INSTITUTION, context),
+        )
         return True
 
     @staticmethod
@@ -2221,6 +2262,8 @@ class GemapStatisticalAnalysisAlgorithm(QgsProcessingAlgorithm):
         alpha_val = 0.01 if alpha_idx == 1 else 0.05
 
         resp_str = self.parameterAsString(parameters, self.RESPONSE_FIELDS, context)
+        study_resp = self.parameterAsString(parameters, self.STUDY_RESPONSIBLE, context).strip()
+        study_inst = self.parameterAsString(parameters, self.STUDY_INSTITUTION, context).strip()
         self._show_report = self.parameterAsBool(parameters, self.SHOW_INTERACTIVE_REPORT, context)
         gen_charts = self.parameterAsBool(parameters, self.GENERATE_CHARTS, context)
         self._auto_export_pdf = self.parameterAsBool(parameters, self.AUTO_EXPORT_PDF, context)
@@ -2430,6 +2473,7 @@ class GemapStatisticalAnalysisAlgorithm(QgsProcessingAlgorithm):
             index_name=parsed_idx,
             date_tag=img_date,
             results=results_obj,
+            study_metadata=_build_study_meta_override(study_resp, study_inst),
             chart_items=chart_items,
             spatial_context=_build_spatial_context(vl, self._last_raster_layer),
             processing_params={
@@ -2561,6 +2605,8 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
     FIELD_ID_COL = "FIELD_ID_COL"
     RESPONSE_FIELDS = "RESPONSE_FIELDS"
     STD_MULTIPLIER = "STD_MULTIPLIER"
+    STUDY_RESPONSIBLE = "STUDY_RESPONSIBLE"
+    STUDY_INSTITUTION = "STUDY_INSTITUTION"
     SHOW_INTERACTIVE_REPORT = "SHOW_INTERACTIVE_REPORT"
     GENERATE_CHARTS = "GENERATE_CHARTS"
     AUTO_EXPORT_PDF = "AUTO_EXPORT_PDF"
@@ -2646,6 +2692,22 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
             )
         )
         self.addParameter(
+            QgsProcessingParameterString(
+                self.STUDY_RESPONSIBLE,
+                "Responsável Técnico (Descrição do Relatório)",
+                "",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.STUDY_INSTITUTION,
+                "Instituição de Pesquisa (Descrição do Relatório)",
+                "",
+                optional=True,
+            )
+        )
+        self.addParameter(
             QgsProcessingParameterBoolean(
                 self.SHOW_INTERACTIVE_REPORT,
                 "5. Abrir Painel de Relatório Interativo na Tela",
@@ -2705,6 +2767,10 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
         rl = _find_matching_raster_in_project(proj, vl=vl, parsed_idx=p_idx, img_date=p_dt)
         self._last_raster_layer = rl
         self._last_raster_id = rl.id() if (rl is not None and rl.isValid()) else None
+        _persist_study_responsible(
+            self.parameterAsString(parameters, self.STUDY_RESPONSIBLE, context),
+            self.parameterAsString(parameters, self.STUDY_INSTITUTION, context),
+        )
         return True
 
     def _resolve_id_column(self, requested_col, all_fields, vlayer=None):
@@ -2763,6 +2829,8 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
         req_col = self.parameterAsString(parameters, self.FIELD_ID_COL, context)
         resp_str = self.parameterAsString(parameters, self.RESPONSE_FIELDS, context)
         k_std = self.parameterAsDouble(parameters, self.STD_MULTIPLIER, context)
+        study_resp = self.parameterAsString(parameters, self.STUDY_RESPONSIBLE, context).strip()
+        study_inst = self.parameterAsString(parameters, self.STUDY_INSTITUTION, context).strip()
         self._show_report = self.parameterAsBool(parameters, self.SHOW_INTERACTIVE_REPORT, context)
         gen_charts = self.parameterAsBool(parameters, self.GENERATE_CHARTS, context)
         self._auto_export_pdf = self.parameterAsBool(parameters, self.AUTO_EXPORT_PDF, context)
@@ -2984,6 +3052,7 @@ class GemapFieldPlotAnalysisAlgorithm(QgsProcessingAlgorithm):
             index_name=parsed_idx,
             date_tag=img_date,
             results=results_obj,
+            study_metadata=_build_study_meta_override(study_resp, study_inst),
             chart_items=chart_items,
             spatial_context=_build_spatial_context(vl, self._last_raster_layer),
             processing_params={
@@ -3110,6 +3179,8 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
     TREAT_COL = "TREAT_COL"
     BLOCK_COL = "BLOCK_COL"
     RESPONSE_FIELDS = "RESPONSE_FIELDS"
+    STUDY_RESPONSIBLE = "STUDY_RESPONSIBLE"
+    STUDY_INSTITUTION = "STUDY_INSTITUTION"
     SHOW_INTERACTIVE_REPORT = "SHOW_INTERACTIVE_REPORT"
     GENERATE_CHARTS = "GENERATE_CHARTS"
     AUTO_EXPORT_PDF = "AUTO_EXPORT_PDF"
@@ -3178,6 +3249,22 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
             )
         )
         self.addParameter(
+            QgsProcessingParameterString(
+                self.STUDY_RESPONSIBLE,
+                "Responsável Técnico (Descrição do Relatório)",
+                "",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.STUDY_INSTITUTION,
+                "Instituição de Pesquisa (Descrição do Relatório)",
+                "",
+                optional=True,
+            )
+        )
+        self.addParameter(
             QgsProcessingParameterBoolean(
                 self.SHOW_INTERACTIVE_REPORT,
                 "6. Abrir Painel de Série Temporal na Tela",
@@ -3235,6 +3322,10 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
             l for l in proj_layers if isinstance(l, QgsVectorLayer) and l.isValid()
         ]
         self._last_raster_layer = _find_matching_raster_in_project(proj)
+        _persist_study_responsible(
+            self.parameterAsString(parameters, self.STUDY_RESPONSIBLE, context),
+            self.parameterAsString(parameters, self.STUDY_INSTITUTION, context),
+        )
         return True
 
     def _collect_series_layers(self, raw_spec, id_col, context):
@@ -3375,6 +3466,8 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
         treat_col = self.parameterAsString(parameters, self.TREAT_COL, context).strip() or None
         block_col = self.parameterAsString(parameters, self.BLOCK_COL, context).strip() or None
         resp_str = self.parameterAsString(parameters, self.RESPONSE_FIELDS, context)
+        study_resp = self.parameterAsString(parameters, self.STUDY_RESPONSIBLE, context).strip()
+        study_inst = self.parameterAsString(parameters, self.STUDY_INSTITUTION, context).strip()
         self._show_report = self.parameterAsBool(parameters, self.SHOW_INTERACTIVE_REPORT, context)
         gen_charts = self.parameterAsBool(parameters, self.GENERATE_CHARTS, context)
         self._auto_export_pdf = self.parameterAsBool(parameters, self.AUTO_EXPORT_PDF, context)
@@ -3548,6 +3641,7 @@ class GemapTimeSeriesAnalysisAlgorithm(QgsProcessingAlgorithm):
             index_name=idx_label,
             date_tag=span_tag,
             results=results_obj,
+            study_metadata=_build_study_meta_override(study_resp, study_inst),
             chart_items=chart_items,
             spatial_context=_build_spatial_context(self._last_vector_layer, self._last_raster_layer),
             processing_params={

@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "GEMAP SR1 — Suíte de Fenotipagem Agrícola, Sensoriamento Remoto, Termografia DJI e Estatística para QGIS"
 message: "Se você utilizar o GEMAP SR1 em pesquisas, artigos, dissertações, teses ou relatórios técnicos, por favor cite este software conforme abaixo."
 type: software
-version: "0.30.0"
-date-released: "2026-12-08"
+version: "0.40.0"
+date-released: "2026-12-09"
 doi: "10.5281/zenodo.24841165"
 identifiers:
   - type: doi
@@ -24,7 +24,11 @@ abstract: >-
   prontos e estatística agronômica nativa para DIC, DBC, Quadrado Latino (DQL), Fatorial Duplo (A x B)
   e Parcelas Subdivididas (Split-Plot com Satterthwaite 1946), análise de talhões sem ANOVA e séries
   temporais multi-datas com AACVV — entregando produto único em JSON canônico + PDF Cartográfico
-  Multipáginas 300 DPI via QgsPrintLayout nativo (com planilhas .xlsx e scripts .R/ExpDes.pt opcionais).
+  Multipáginas 300 DPI via QgsPrintLayout nativo (com grade inferior/direita vertical sem decimais,
+  rótulos transparentes com halo fino e rotação automática orientada às parcelas, campos separados
+  de Responsável Técnico e Instituição de Pesquisa, legenda padronizada com ficha técnica dinâmica
+  de fórmula e base lógica de cada índice, abertura no Compositor de Impressão do QGIS e planilhas
+  .xlsx e scripts .R/ExpDes.pt opcionais).
 keywords:
   - QGIS
   - agricultura de precisão

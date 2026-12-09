@@ -1,6 +1,6 @@
 # GEMAP SR1 — Fenotipagem Agrícola, Sensoriamento Remoto e Estatística para QGIS
 
-[![Versão](https://img.shields.io/badge/vers%C3%A3o-0.30.0-157006.svg)](https://github.com/afcorreia/gemap/releases)
+[![Versão](https://img.shields.io/badge/vers%C3%A3o-0.40.0-157006.svg)](https://github.com/afcorreia/gemap/releases)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24841165.svg)](https://doi.org/10.5281/zenodo.24841165)
 [![QGIS](https://img.shields.io/badge/QGIS-3.34%20LTR%2B%20%7C%204.x%20(Qt6)-373A68.svg)](https://qgis.org/)
 [![Licença](https://img.shields.io/badge/licen%C3%A7a-GPL--3.0--or--later-B0284B.svg)](LICENSE)
@@ -12,7 +12,7 @@
 ---
 
 ### English Overview
-**GEMAP SR1 (v0.30.0)** is an open-source Processing & GUI plugin for **QGIS 3.34 LTR+ and QGIS 4.x (PyQt6 / GDAL 4)** designed for precision agriculture, high-throughput field phenotyping, and reproducible agronomic statistics. It integrates plot and commercial field delineation (`1A–1C`), an interactive **1D 2D Plot Layout & Commercial Fields Editor** (treatment renaming, `Factor_A`/`Factor_B`, seeded randomization, Excel clipboard paste, and ellipsoidal `Area_ha`), fast pre-flight QA inspection (`CRS`, `GSD`/pixel density, radiometry, and `SCL` clouds), tiled/BigTIFF asynchronous extraction (`QgsProcessingAlgRunnerTask`) of 13 spectral indices (UAV RGB/multispectral and Copernicus Sentinel-2 `.SAFE`/`.zip` via GDAL `VRT` with `BOA -1000` compensation), isolated weed detection, DJI thermal / `CWSI` processing, pre-computed index ingestion, and native statistical engines for **CRD (`DIC`), RCBD (`DBC`), Latin Square (`DQL`), Two-Way Factorial (`A × B`), and Split-Plot (`Satterthwaite 1946`)** designs, commercial fields without ANOVA, and multi-date time-series / `AACVV`. Results are delivered as a single unified product — **canonical audit `JSON` (Schema 1.0) + 300 DPI multi-page Cartographic `PDF` via native `QgsPrintLayout`** (editable directly in QGIS Print Layout Designer) — while styled `.xlsx` workbooks and `.R` (`ExpDes.pt`) scripts remain available as optional exports.
+**GEMAP SR1 (v0.40.0)** is an open-source Processing & GUI plugin for **QGIS 3.34 LTR+ and QGIS 4.x (PyQt6 / GDAL 4)** designed for precision agriculture, high-throughput field phenotyping, and reproducible agronomic statistics. It integrates plot and commercial field delineation (`1A–1C`), an interactive **1D 2D Plot Layout & Commercial Fields Editor** (treatment renaming, `Factor_A`/`Factor_B`, seeded randomization, Excel clipboard paste, and ellipsoidal `Area_ha`), fast pre-flight QA inspection (`CRS`, `GSD`/pixel density, radiometry, and `SCL` clouds), tiled/BigTIFF asynchronous extraction (`QgsProcessingAlgRunnerTask`) of 13 spectral indices (UAV RGB/multispectral and Copernicus Sentinel-2 `.SAFE`/`.zip` via GDAL `VRT` with `BOA -1000` compensation), isolated weed detection, DJI thermal / `CWSI` processing, pre-computed index ingestion, and native statistical engines for **CRD (`DIC`), RCBD (`DBC`), Latin Square (`DQL`), Two-Way Factorial (`A × B`), and Split-Plot (`Satterthwaite 1946`)** designs, commercial fields without ANOVA, and multi-date time-series / `AACVV`. Results are delivered as a single unified product — **canonical audit `JSON` (Schema 1.0) + 300 DPI multi-page Cartographic `PDF` via native `QgsPrintLayout`** featuring separate Technical Responsible & Research Institution metadata, dynamic index formula & agronomic rationale cards inside the plate legend, transparent halo plot labels auto-aligned via `orientedMinimumBoundingBox`, bottom/right vertical zero-decimal coordinate grids, and direct opening in the QGIS Print Layout Designer — while styled `.xlsx` workbooks and `.R` (`ExpDes.pt`) scripts remain optional exports.
 
 ---
 
@@ -25,11 +25,11 @@ flowchart LR
     OUT --> E3["Etapa 3: Estatística & Relatório Cartográfico<br/>3A DIC/DBC/DQL/Fatorial/Split-Plot<br/>3B Talhões (Sem ANOVA) | 3C Séries + AACVV<br/>JSON Canônico + PDF Cartográfico 300 DPI"]
 ```
 
-| Etapa | Ferramentas (Processing IDs / GUI) | Principais Recursos (v0.30.0) |
+| Etapa | Ferramentas (Processing IDs / GUI) | Principais Recursos (v0.40.0) |
 | :--- | :--- | :--- |
 | **1. Camadas, Parcelas e Croqui** | `01A` (`fieldshape_4pts`)<br>`01B` (`fieldshape_dims`)<br>`01C` (`fieldshape_poly`)<br>**`1D` (`PlotLayoutEditorDialog`)** | • 3 fontes de entrada: Ortofoto Multibanda, Bandas Separadas/Sentinel-2 (`.SAFE`/`.zip`/pasta) ou Índice Pronto.<br>• Modo dual **Experimento Agronômico** vs. **Talhões Comerciais** (sem `Bloco`/`Tratamento`), semente de casualização reproduzível, `Area_ha` geodésica e correção do `01C` preservando geometria/atributos de polígono único.<br>• **Editor Interativo `1D`**: renomeação de tratamentos (`T01 → nome real`), matriz 2D colorida sincronizada com o mapa, suporte a `Fator_A`/`Fator_B`, sorteios (DIC/DBC/DQL/Split-Plot), colagem direta do Excel (`Ctrl+V`) e gravação transacional preservando colunas `*_Med` já extraídas.<br>• **Inspetor Pré-Voo (`< 50 ms`)**: valida SRC, interseção, densidade (`px/parcela`), radiometria, offset `BOA -1000` e nuvens `SCL`. |
 | **2. Extração Contextual e Classificação** | `02A` (`unified_pipeline`)<br>`02B` (`dji_thermal_pipeline`)<br>`02C` (`weeds_pipeline`)<br>`02D` (`precomputed_index_pipeline`) | • **Execução assíncrona** via `QgsProcessingAlgRunnerTask` (sem congelar o QGIS), GeoTIFF otimizado (`TILED=YES`, `LZW`, `BIGTIFF=IF_SAFER`, pirâmides automáticas), estatística zonal vetorizada $O(N)$ (`scipy.ndimage.find_objects`) e área geodésica real em `EPSG:4326`/`4674`.<br>• **Assistente Contextual**: calcula estritamente apenas o que estiver marcado; isolamento total Drone × Sentinel-2.<br>• 13 índices espectrais, perfis culturais (`1–6`), plantas daninhas (`02C`), termal DJI/CWSI (`02B`, histograma convertido para `°C` na ROI das parcelas) e índices prontos (`02D`).<br>• Grava manifesto `JSON` canônico de extração em `Relatorios/`; planilha `.xlsx` opcional (desativada por padrão). |
-| **3. Estatística e Relatório Cartográfico** | `03B` (`stats_graphics_pipeline`)<br>`03C` (`field_plot_stats_pipeline`)<br>`03D` (`time_series_pipeline`) | • **3A (Experimentos)**: motor nativo Python para **DIC**, **DBC** (balanceado & MQO Tipo II), **Quadrado Latino (`DQL`)**, **Fatorial Duplo (`A × B` em DIC/DBC)** com desdobramento automático de interação e **Parcelas Subdivididas (`Split-Plot` em DIC/DBC)** com Erro A, Erro B e aproximação de **Satterthwaite (1946)**; pressupostos completos (**Shapiro-Wilk**, **Bartlett** e **Levene**) e **Tukey-Kramer** (`α = 5%` ou `1%`) com letras exatas (**Piepho, 2004**).<br>• **3B (Talhões Comerciais)**: descritiva intra-talhão (`IQR`, `IUD%`, zonas, gradiente X/Y) e comparação entre talhões (Welch *t* / Mann-Whitney U guiados por Shapiro-Wilk e Kruskal-Wallis + **Holm**).<br>• **3C (Séries Temporais)**: múltiplos índices/datas (inclusive GeoPackages multi-tabela), testes pareados/Friedman, taxa diária e **AACVV** (com DBC/DIC automático).<br>• **Produto Único de Relatório**: **JSON canônico (Schema 1.0)** + **PDF Cartográfico Multipáginas 300 DPI** via `QgsPrintLayout` nativo (Prancha cartográfica A4 Paisagem com grade de coordenadas, seta norte, escala métrica e legenda + páginas analíticas A4 Retrato com tabelas vetoriais e gráficos 300 DPI) + botão **"Abrir no Compositor de Impressão do QGIS"**. Planilhas `.xlsx` estilizadas e scripts `.R` (`ExpDes.pt`) disponíveis como **exportações opcionais** (desativadas por padrão). |
+| **3. Estatística e Relatório Cartográfico** | `03B` (`stats_graphics_pipeline`)<br>`03C` (`field_plot_stats_pipeline`)<br>`03D` (`time_series_pipeline`) | • **3A (Experimentos)**: motor nativo Python para **DIC**, **DBC** (balanceado & MQO Tipo II), **Quadrado Latino (`DQL`)**, **Fatorial Duplo (`A × B` em DIC/DBC)** com desdobramento automático de interação e **Parcelas Subdivididas (`Split-Plot` em DIC/DBC)** com Erro A, Erro B e aproximação de **Satterthwaite (1946)**; pressupostos completos (**Shapiro-Wilk**, **Bartlett** e **Levene**) e **Tukey-Kramer** (`α = 5%` ou `1%`) com letras exatas (**Piepho, 2004**).<br>• **3B (Talhões Comerciais)**: descritiva intra-talhão (`IQR`, `IUD%`, zonas, gradiente X/Y) e comparação entre talhões (Welch *t* / Mann-Whitney U guiados por Shapiro-Wilk e Kruskal-Wallis + **Holm**).<br>• **3C (Séries Temporais)**: múltiplos índices/datas (inclusive GeoPackages multi-tabela), testes pareados/Friedman, taxa diária e **AACVV** (com DBC/DIC automático).<br>• **Produto Único de Relatório**: **JSON canônico (Schema 1.0)** + **PDF Cartográfico Multipáginas 300 DPI** via `QgsPrintLayout` nativo: Prancha A4 Paisagem com grade inferior/direita vertical (`6,5 pt`, sem decimais), rótulos transparentes com halo fino e alinhamento angular automático (`orientedMinimumBoundingBox`) exibindo Tratamento/Bloco ou Talhão + média + classes `A/M/B`, campos separados de **Responsável Técnico** e **Instituição de Pesquisa**, quadro de **Legenda** padronizado em `DejaVu Sans` (sem `Banda 1 (Gray)`, 3 casas decimais) com **ficha técnica dinâmica de fórmula e base lógica de cada índice**, mais páginas analíticas A4 Retrato e botão **"Abrir no Compositor de Impressão do QGIS"**. Planilhas `.xlsx` e scripts `.R` (`ExpDes.pt`) mantidos como **exportações opcionais** (desativadas por padrão). |
 
 ---
 
@@ -40,7 +40,7 @@ flowchart LR
 - Nenhuma dependência externa extra além do ambiente Python padrão do QGIS (`PyQt`, `GDAL/OGR`, `NumPy`, `SciPy`, `Matplotlib`).
 
 ### Instalação a partir do pacote `.zip`
-1. Baixe o arquivo `gemap_sr1_v0.30.0.zip` na aba [**Releases**](https://github.com/afcorreia/gemap/releases).
+1. Baixe o arquivo `gemap_sr1_v0.40.0.zip` na aba [**Releases**](https://github.com/afcorreia/gemap/releases).
 2. No QGIS, acesse **Complementos → Gerenciar e Instalar Complementos… → Instalar a partir do ZIP**.
 3. Selecione o arquivo `.zip` baixado e clique em **Instalar Complemento**.
 4. O painel lateral é aberto pelo botão **GEMAP SR1** na barra de ferramentas ou em **Complementos → GEMAP SR1**, e todas as 10 ferramentas ficam registradas na **Caixa de Ferramentas de Processamento**.
@@ -52,7 +52,7 @@ flowchart LR
 - [**Manual do Usuário e Dicionário de Dados**](docs/manual_usuario.md) — guia passo a passo das Etapas 1 (`1A–1D`), 2 e 3, produto único `JSON + PDF Cartográfico`, interpretação do Inspetor Pré-Voo e definição de todas as colunas exportadas.
 - [**Fundamentação Metodológica e Equações**](docs/fundamentacao_metodologica.md) — equações espectrais (13 índices), normalização radiométrica (`BOA -1000` e `SCL`), termografia/CWSI, Otsu, plantas daninhas e formulação estatística completa (`DIC`, `DBC` Tipo II, `DQL`, `Fatorial Duplo`, `Split-Plot` + Satterthwaite 1946, Bartlett/Levene, Tukey-Kramer, Piepho 2004, Holm, Friedman e AACVV) com referências bibliográficas.
 - [**Exemplos Práticos e Tutoriais**](docs/exemplos/README.md) — espaço dedicado aos estudos de caso, dados de exemplo e capturas de tela.
-- [**Histórico de Versões (Changelog)**](CHANGELOG.md) — registro detalhado das versões (`v0.20.1` → `v0.30.0`).
+- [**Histórico de Versões (Changelog)**](CHANGELOG.md) — registro detalhado das versões (`v0.20.1` → `v0.40.0`).
 
 ---
 
@@ -117,14 +117,14 @@ gemap/
 Você pode utilizar o botão **"Cite this repository"** na barra lateral do GitHub (gerado automaticamente a partir de [CITATION.cff](CITATION.cff)) ou a referência oficial com **DOI Zenodo**:
 
 **APA:**
-> Corrêia, A. F., Moriyama, T., Pansera Cardoso, E., Okano, R., Alves Ferreira, R. L., Gulela, G. C., Maquivatihe, N. F., Moreno, G., Dos Santos Bruch, S. L., Plantikow Frank, C., & Wachholz, D. (2026). *GEMAP SR1: Suíte de Fenotipagem Agrícola, Sensoriamento Remoto, Termografia DJI e Estatística para QGIS* (Versão 0.30.0) [Software]. GEMAP — Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisão / CCA / Unioeste. https://doi.org/10.5281/zenodo.24841165
+> Corrêia, A. F., Moriyama, T., Pansera Cardoso, E., Okano, R., Alves Ferreira, R. L., Gulela, G. C., Maquivatihe, N. F., Moreno, G., Dos Santos Bruch, S. L., Plantikow Frank, C., & Wachholz, D. (2026). *GEMAP SR1: Suíte de Fenotipagem Agrícola, Sensoriamento Remoto, Termografia DJI e Estatística para QGIS* (Versão 0.40.0) [Software]. GEMAP — Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisão / CCA / Unioeste. https://doi.org/10.5281/zenodo.24841165
 
 **BibTeX:**
 ```bibtex
 @software{correia2026gemapsr1,
   author       = {Corr{\^e}ia, Arlindo Fabr{\'i}cio and Moriyama, Thiago and Pansera Cardoso, Eron and Okano, Rafael and Alves Ferreira, Rafael Lucas and Gulela, Gerson Calto and Maquivatihe, Nordino Francisco and Moreno, Giovane and Dos Santos Bruch, Samuel Luiz and Plantikow Frank, Caio and Wachholz, Diogo},
   title        = {{GEMAP SR1: Su{\'i}te de Fenotipagem Agr{\'i}cola, Sensoriamento Remoto, Termografia DJI e Estat{\'i}stica para QGIS}},
-  version      = {0.30.0},
+  version      = {0.40.0},
   year         = {2026},
   publisher    = {Zenodo},
   doi          = {10.5281/zenodo.24841165},

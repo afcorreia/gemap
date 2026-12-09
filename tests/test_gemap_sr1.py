@@ -765,14 +765,14 @@ def test_qgis4_classfactory_initgui_and_provider_lifecycle(qgis_app):
 
     plugin.toggle_dock(True)
     assert plugin.dock is not None
-    assert "v0.30.0" in plugin.dock.windowTitle()
+    assert "v0.40.0" in plugin.dock.windowTitle()
 
     zenodo_json = os.path.join(WORKSPACE, ".zenodo.json")
     if os.path.isfile(zenodo_json):
         import json
         with open(zenodo_json, "r", encoding="utf-8") as fh:
             zdata = json.load(fh)
-        assert zdata["version"] == "0.30.0"
+        assert zdata["version"] == "0.40.0"
         assert len(zdata["creators"]) == 11
         assert "Geoprocessamento, Meio Ambiente e Agricultura de Precisão" in zdata["creators"][0]["affiliation"]
 
@@ -1166,12 +1166,12 @@ def test_v030_version_and_orcid_11_authors_parity():
     import json
     from gemap_sr1.core.version import PLUGIN_VERSION, ZENODO_DOI
 
-    assert PLUGIN_VERSION == "0.30.0"
+    assert PLUGIN_VERSION == "0.40.0"
     assert ZENODO_DOI == "10.5281/zenodo.24841165"
 
-    cfg = configparser.ConfigParser(interpolation=None)
+    cfg = configparser.ConfigParser()
     cfg.read(os.path.join(PLUGIN_DIR, "metadata.txt"), encoding="utf-8")
-    assert cfg["general"]["version"].strip() == "0.30.0"
+    assert cfg["general"]["version"].strip() == "0.40.0"
 
     expected_members = [
         ("0000-0001-8020-5425", "Corrêia"),
@@ -1189,16 +1189,16 @@ def test_v030_version_and_orcid_11_authors_parity():
 
     with open(os.path.join(WORKSPACE, ".zenodo.json"), "r", encoding="utf-8") as fh:
         zdata = json.load(fh)
-    assert zdata["version"] == "0.30.0"
+    assert zdata["version"] == "0.40.0"
     assert len(zdata["creators"]) == 11
     z_by_orcid = {c["orcid"]: c["name"] for c in zdata["creators"]}
     for oid, fam in expected_members:
         assert oid in z_by_orcid and fam in z_by_orcid[oid]
 
     cff_txt = open(os.path.join(WORKSPACE, "CITATION.cff"), "r", encoding="utf-8").read()
-    assert 'version: "0.30.0"' in cff_txt
+    assert 'version: "0.40.0"' in cff_txt
     readme_txt = open(os.path.join(WORKSPACE, "README.md"), "r", encoding="utf-8").read()
-    assert "0.30.0" in readme_txt
+    assert "0.40.0" in readme_txt
     for oid, fam in expected_members:
         assert oid in cff_txt and fam in cff_txt
         assert oid in readme_txt and fam in readme_txt
@@ -1831,7 +1831,7 @@ def test_v030_optional_xlsx_styled_and_r_scripts_when_enabled_qgis4(qgis_app, tm
     r_files = glob.glob(str(out_dir / "**" / "*.R"), recursive=True)
     assert len(r_files) == 1
     r_txt = open(r_files[0], encoding="utf-8").read()
-    assert "psub2.dbc(" in r_txt and "v0.30.0" in r_txt
+    assert "psub2.dbc(" in r_txt and "v0.40.0" in r_txt
 
     # Valida OpenXML nativo estilizado (xl/styles.xml + autoFilter)
     with zipfile.ZipFile(res["OUTPUT_XLSX"], "r") as zf:
@@ -2162,11 +2162,11 @@ def test_v030_report_dialogs_on_demand_callbacks_and_composer_qgis4(qgis_app, tm
         on_export_xlsx=lambda: (called.__setitem__("xlsx", called["xlsx"] + 1) or str(tmp_path / "x.xlsx")),
         on_export_r=lambda: (called.__setitem__("r", called["r"] + 1) or str(tmp_path / "a.R")),
     )
-    assert "v0.30.0" in dlg_e.windowTitle()
+    assert "v0.40.0" in dlg_e.windowTitle()
 
     w_res = run_within_field_analysis([{"Y": 0.4}, {"Y": 0.6}, {"Y": 0.8}], "Y", [1, 2, 3], [1, 2, 3], field_label="T01")
     dlg_f = RelatorioTalhoesDialog(0, [w_res], [], str(tmp_path), "", PLUGIN_DIR)
-    assert "v0.30.0" in dlg_f.windowTitle()
+    assert "v0.40.0" in dlg_f.windowTitle()
 
     proj = QgsProject.instance()
     layout = open_bundle_in_qgis_composer(bundle, iface=None, project=proj, plugin_dir=PLUGIN_DIR)
@@ -2183,5 +2183,329 @@ def test_v030_build_zip_cross_version_validator():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     meta, n_py = mod.validate_plugin()
-    assert meta["version"].strip() == "0.30.0"
+    assert meta["version"].strip() == "0.40.0"
     assert n_py >= 30
+
+
+# ---------------------------------------------------------------------------
+# Novos testes v0.40.0: Responsável Técnico x Instituição, Ficha Técnica de Índices,
+# Limpeza de Legenda (Banda 1 Gray / 3 decimais), Grade Inferior/Direita e Rótulos Orientados
+# ---------------------------------------------------------------------------
+
+def test_v040_index_technical_catalog_covers_all_app_indices():
+    from gemap_sr1.core.raster_ops import ALL_INDICES_LIST
+    from gemap_sr1.core.workflow_specs import (
+        INDEX_TECHNICAL_CATALOG,
+        resolve_index_technical_info,
+    )
+
+    for idx_nm in ALL_INDICES_LIST:
+        assert idx_nm in INDEX_TECHNICAL_CATALOG
+        info = resolve_index_technical_info(idx_nm)
+        assert info["code"] == idx_nm
+        assert len(info["formula"]) >= 5
+        assert len(info["rationale"]) >= 25
+        assert len(info["reference"]) >= 4
+
+    for extra_tok, expected_code in [
+        ("EXGR_100126", "EXGR"),
+        ("Temp_Celsius_081226", "Temp °C"),
+        ("CWSI_Estresse_081226", "CWSI"),
+        ("Plantas_Daninhas_081226", "Daninhas"),
+        ("FCV_Pct", "FCV%"),
+        ("CHM_100126", "CHM"),
+        ("LAI_100126", "LAI"),
+    ]:
+        info = resolve_index_technical_info(extra_tok)
+        assert info["code"] == expected_code
+        assert info["formula"] and info["rationale"]
+
+    # Fallback elegante para variável externa 02D
+    fb_info = resolve_index_technical_info("EVI_CUSTOM_100126")
+    assert fb_info["code"] == "EVI_CUSTOM"
+    assert "02D" in fb_info["formula"]
+
+
+def test_v040_separate_technical_responsible_and_institution_pipeline(qgis_app, tmp_path):
+    from qgis.PyQt.QtWidgets import QLabel
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsFeature,
+        QgsField,
+        QgsGeometry,
+        QgsPointXY,
+        QgsProcessingContext,
+        QgsProcessingFeedback,
+        QgsProject,
+        QgsVectorLayer,
+    )
+    from qgis.PyQt.QtCore import QVariant
+    from gemap_sr1.core.pdf_exporter import PdfReportMetadataDialog, build_metadata_html_block
+    from gemap_sr1.core.report_bundle import (
+        create_report_bundle,
+        load_persisted_study_metadata,
+        load_report_bundle_json,
+        save_persisted_study_metadata,
+        save_report_bundle_json,
+    )
+    from gemap_sr1.gui.field_report_dialog import RelatorioTalhoesDialog
+    from gemap_sr1.gui.report_dialog import RelatorioEstatisticoDialog
+    from gemap_sr1.gui.stats_execution_dialog import GemapStatsExecutionDialog
+    from gemap_sr1.processing.algorithms import (
+        GemapFieldPlotAnalysisAlgorithm,
+        GemapStatisticalAnalysisAlgorithm,
+        GemapTimeSeriesAnalysisAlgorithm,
+    )
+
+    # 1. Migração automática de registro legado multilinhas (nome + instituição no mesmo campo)
+    save_persisted_study_metadata({
+        "responsavel": "Arlindo Fabrício Corrêia\nGEMAP / Unioeste",
+        "instituicao": "",
+    })
+    migrated = load_persisted_study_metadata()
+    assert migrated["responsavel"] == "Arlindo Fabrício Corrêia"
+    assert migrated["instituicao"] == "GEMAP / Unioeste"
+
+    # 2. PdfReportMetadataDialog e HTML block com campos distintos
+    save_persisted_study_metadata({
+        "responsavel": "Prof. Dr. Arlindo Fabrício Corrêia",
+        "instituicao": "Unioeste — CCA / GEMAP",
+    })
+    mdlg = PdfReportMetadataDialog(default_title="Milho EXGR")
+    lbls = [w.text() for w in mdlg.findChildren(QLabel)]
+    assert any("Responsável Técnico" in t for t in lbls)
+    assert any("Instituição de Pesquisa" in t for t in lbls)
+    assert mdlg.txt_resp.text() == "Prof. Dr. Arlindo Fabrício Corrêia"
+    assert mdlg.txt_inst.text() == "Unioeste — CCA / GEMAP"
+    mdlg.close()
+
+    html = build_metadata_html_block(mdlg.metadata)
+    assert "Responsável Técnico" in html and "Instituição de Pesquisa" in html
+    assert "Unioeste — CCA / GEMAP" in html
+
+    # 3. Assistente 3A/3B/3C e parâmetros STUDY_RESPONSIBLE / STUDY_INSTITUTION em 03B/03C/03D
+    vl = QgsVectorLayer("Polygon?crs=EPSG:32721", "EXGR_100126", "memory")
+    pr = vl.dataProvider()
+    pr.addAttributes([
+        QgsField("Plot_ID", QVariant.Int),
+        QgsField("Tratamento", QVariant.String),
+        QgsField("Bloco", QVariant.String),
+        QgsField("EXGR_Med", QVariant.Double),
+    ])
+    vl.updateFields()
+    feats = []
+    pid = 0
+    for b in range(1, 4):
+        for t in range(1, 4):
+            pid += 1
+            x0, y0 = 700000.0 + t * 12.0, 7240000.0 + b * 12.0
+            ft = QgsFeature(vl.fields())
+            ft.setGeometry(QgsGeometry.fromPolygonXY([[
+                QgsPointXY(x0, y0), QgsPointXY(x0 + 10, y0),
+                QgsPointXY(x0 + 10, y0 + 10), QgsPointXY(x0, y0 + 10), QgsPointXY(x0, y0)
+            ]]))
+            ft.setAttributes([pid, f"T{t:02d}", f"B{b:02d}", round(0.10 + 0.05 * t + 0.01 * b, 4)])
+            feats.append(ft)
+    pr.addFeatures(feats)
+    vl.updateExtents()
+
+    for mode_k in ("experimental", "talhoes", "series"):
+        dlg_exec = GemapStatsExecutionDialog(mode_key=mode_k, initial_layer=vl)
+        dlg_exec.txt_responsavel.setText("Eng. Agr. Responsável")
+        dlg_exec.txt_instituicao.setText("Instituto Agronômico Parceiro")
+        _, params = dlg_exec.build_parameters(out_dir=str(tmp_path))
+        assert params["STUDY_RESPONSIBLE"] == "Eng. Agr. Responsável"
+        assert params["STUDY_INSTITUTION"] == "Instituto Agronômico Parceiro"
+        dlg_exec.close()
+
+    for alg_cls in (
+        GemapStatisticalAnalysisAlgorithm,
+        GemapFieldPlotAnalysisAlgorithm,
+        GemapTimeSeriesAnalysisAlgorithm,
+    ):
+        alg = alg_cls()
+        alg.initAlgorithm({})
+        assert alg.parameterDefinition("STUDY_RESPONSIBLE") is not None
+        assert alg.parameterDefinition("STUDY_INSTITUTION") is not None
+
+    proj = QgsProject.instance()
+    proj.clear()
+    proj.addMapLayer(vl)
+    proj.setCrs(QgsCoordinateReferenceSystem("EPSG:32721"))
+    ctx = QgsProcessingContext(); ctx.setProject(proj)
+    fb = QgsProcessingFeedback()
+    alg_exp = GemapStatisticalAnalysisAlgorithm()
+    alg_exp.initAlgorithm({})
+    params_exp = {
+        "INPUT_LAYER": vl, "IMG_DATE": "100126", "DESIGN_TYPE": 1,
+        "TREAT_FIELD": "Tratamento", "BLOCK_FIELD": "Bloco", "RESPONSE_FIELDS": "EXGR_Med",
+        "STUDY_RESPONSIBLE": "Dra. Ana Pesquisadora",
+        "STUDY_INSTITUTION": "EMBRAPA / Parceria GEMAP",
+        "SHOW_INTERACTIVE_REPORT": False, "GENERATE_CHARTS": False,
+        "AUTO_EXPORT_PDF": False, "EXPORT_XLSX": False, "EXPORT_R_SCRIPT": False,
+        "OUTPUT_FOLDER": str(tmp_path / "out_03b_v040"),
+    }
+    alg_exp.prepareAlgorithm(params_exp, ctx, fb)
+    res_exp = alg_exp.processAlgorithm(params_exp, ctx, fb)
+    b_disk = load_report_bundle_json(res_exp["OUTPUT_JSON"])
+    assert b_disk["study_metadata"]["responsavel"] == "Dra. Ana Pesquisadora"
+    assert b_disk["study_metadata"]["instituicao"] == "EMBRAPA / Parceria GEMAP"
+
+    # 4. Sincronização inline nos diálogos interativos de relatório
+    json_s = str(tmp_path / "sync_v040.json")
+    b_sync = create_report_bundle("EXPERIMENTAL", "EXGR", "100126", [])
+    save_report_bundle_json(b_sync, json_s)
+    dlg_r = RelatorioEstatisticoDialog([], [], str(tmp_path), "", PLUGIN_DIR, report_bundle=b_sync, json_path=json_s)
+    dlg_r.txt_responsavel.setText("Pesquisador Editado")
+    dlg_r.txt_instituicao.setText("Universidade Parceira")
+    dlg_r._sync_responsible_to_bundle()
+    assert load_report_bundle_json(json_s)["study_metadata"]["responsavel"] == "Pesquisador Editado"
+    assert load_report_bundle_json(json_s)["study_metadata"]["instituicao"] == "Universidade Parceira"
+    dlg_r.close()
+
+    dlg_t = RelatorioTalhoesDialog(0, [], [], str(tmp_path), "", PLUGIN_DIR, report_bundle=b_sync, json_path=json_s)
+    dlg_t.txt_responsavel.setText("Consultor Campo")
+    dlg_t.txt_instituicao.setText("Cooperativa Agrícola")
+    dlg_t._sync_responsible_to_bundle()
+    assert load_report_bundle_json(json_s)["study_metadata"]["responsavel"] == "Consultor Campo"
+    assert load_report_bundle_json(json_s)["study_metadata"]["instituicao"] == "Cooperativa Agrícola"
+    dlg_t.close()
+
+
+def test_v040_cartographic_plate_legend_index_card_clean_band_and_oriented_halo_labels(qgis_app, tmp_path):
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsFeature,
+        QgsField,
+        QgsGeometry,
+        QgsLayoutItemLabel,
+        QgsLayoutItemLegend,
+        QgsLayoutItemMap,
+        QgsLayoutItemMapGrid,
+        QgsLegendStyle,
+        QgsPalLayerSettings,
+        QgsPointXY,
+        QgsProject,
+        QgsRasterLayer,
+        QgsVectorLayer,
+    )
+    from qgis.PyQt.QtCore import QVariant
+    from gemap_sr1.core.cartographic_layout import (
+        build_cartographic_print_layout,
+        export_bundle_to_cartographic_pdf,
+    )
+    from gemap_sr1.core.raster_ops import apply_raster_qml_style
+    from gemap_sr1.core.report_bundle import create_report_bundle
+    from gemap_sr1.core.vector_ops import apply_plot_summary_style
+
+    proj = QgsProject.instance()
+    proj.clear()
+
+    # Parcelas inclinadas (-57°) com atributos completos
+    vl = QgsVectorLayer("Polygon?crs=EPSG:32721", "EXGR_100126", "memory")
+    pr = vl.dataProvider()
+    pr.addAttributes([
+        QgsField("Tratamento", QVariant.String),
+        QgsField("Bloco", QVariant.String),
+        QgsField("EXGR_Med", QVariant.Double),
+        QgsField("EXGR_P_Alto", QVariant.Double),
+        QgsField("EXGR_P_Medio", QVariant.Double),
+        QgsField("EXGR_P_Baixo", QVariant.Double),
+    ])
+    vl.updateFields()
+    rad = math.radians(-57.0)
+    ux, uy = math.cos(rad), math.sin(rad)
+    vx, vy = -math.sin(rad), math.cos(rad)
+    feats = []
+    for b in range(3):
+        for t in range(4):
+            cx = 775280.0 + b * 48.0 * ux + t * 16.5 * vx
+            cy = 7267730.0 + b * 48.0 * uy + t * 16.5 * vy
+            p0 = QgsPointXY(cx, cy)
+            p1 = QgsPointXY(cx + 42.0 * ux, cy + 42.0 * uy)
+            p2 = QgsPointXY(p1.x() + 13.0 * vx, p1.y() + 13.0 * vy)
+            p3 = QgsPointXY(cx + 13.0 * vx, cy + 13.0 * vy)
+            ft = QgsFeature(vl.fields())
+            ft.setGeometry(QgsGeometry.fromPolygonXY([[p0, p1, p2, p3, p0]]))
+            ft.setAttributes([f"T{t + 1:02d}", f"B{b + 1:02d}", round(0.18 - 0.04 * b, 4), 35.0, 55.0, 10.0])
+            feats.append(ft)
+    pr.addFeatures(feats)
+    vl.updateExtents()
+    apply_plot_summary_style(vl, metric_name="EXGR", enable_labels=True)
+
+    # Raster EXGR sintético
+    tif_p = str(tmp_path / "EXGR_100126.tif")
+    ext = vl.extent()
+    ds = gdal.GetDriverByName("GTiff").Create(tif_p, 80, 80, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform((ext.xMinimum() - 5, (ext.width() + 10) / 80.0, 0, ext.yMaximum() + 5, 0, -(ext.height() + 10) / 80.0))
+    srs = osr.SpatialReference(); srs.ImportFromEPSG(32721); ds.SetProjection(srs.ExportToWkt())
+    ds.GetRasterBand(1).WriteArray(np.linspace(-0.3266, 0.2794, 6400, dtype=np.float32).reshape(80, 80))
+    ds = None
+    rl = QgsRasterLayer(tif_p, "EXGR_100126")
+    assert rl.isValid()
+    apply_raster_qml_style(rl, -0.326596, 0.279425)
+
+    proj.addMapLayer(vl)
+    proj.addMapLayer(rl)
+    proj.setCrs(QgsCoordinateReferenceSystem("EPSG:32721"))
+
+    bundle = create_report_bundle(
+        scope="EXPERIMENTAL",
+        index_name="EXGR",
+        date_tag="100126",
+        results=[],
+        study_metadata={
+            "responsavel": "Prof. Dr. Arlindo Fabrício Corrêia",
+            "instituicao": "GEMAP / CCA / Unioeste",
+            "projeto": "Validação v0.40.0",
+        },
+        spatial_context={"crs_authid": "EPSG:32721", "vector_layer_id": vl.id(), "raster_layer_id": rl.id()},
+        processing_params={"design_code": 1, "treat_field": "Tratamento", "block_field": "Bloco"},
+    )
+
+    layout = build_cartographic_print_layout(
+        bundle, project=proj, vector_layer=vl, raster_layer=rl, plugin_dir=PLUGIN_DIR, include_charts=False
+    )
+
+    # 1. Verifica textos na Página 0 (Prancha) e Página 1 (Laudo)
+    p0_txts = [it.text() for it in layout.items() if isinstance(it, QgsLayoutItemLabel) and it.page() == 0]
+    p1_txts = [it.text() for it in layout.items() if isinstance(it, QgsLayoutItemLabel) and it.page() == 1]
+    assert any("Responsável Técnico: Prof. Dr. Arlindo Fabrício Corrêia" in t for t in p0_txts)
+    assert any("Instituição de Pesquisa: GEMAP / CCA / Unioeste" in t for t in p0_txts)
+    assert any("EXGR — Excesso Verde menos Excesso Vermelho" in t for t in p0_txts)
+    assert any("Fórmula:" in t and "Base lógica:" in t and "Meyer & Neto (2008)" in t for t in p0_txts)
+    assert any("Responsável Técnico: Prof. Dr. Arlindo Fabrício Corrêia" in t and "Instituição de Pesquisa: GEMAP / CCA / Unioeste" in t for t in p1_txts)
+
+    # 2. Verifica legenda limpa (sem 'Band 1 (Gray)', títulos diferenciados, 3 decimais na rampa e DejaVu Sans)
+    legends = [it for it in layout.items() if isinstance(it, QgsLayoutItemLegend)]
+    assert len(legends) == 1
+    leg = legends[0]
+    assert leg.title() == "LEGENDA"
+    assert leg.rstyle(QgsLegendStyle.Style.Title).textFormat().font().family() == "DejaVu Sans"
+    r_node = leg.model().rootGroup().findLayer(rl.id())
+    assert r_node is not None
+    r_leg_nodes = leg.model().layerLegendNodes(r_node)
+    assert not any("band " in str(n.data(0) or "").lower() or "banda " in str(n.data(0) or "").lower() for n in r_leg_nodes)
+    assert rl.renderer().shader().rasterShaderFunction().legendSettings().numericFormat().numberDecimalPlaces() == 3
+
+    # 3. Verifica grade (Inferior/Direita vertical, 0 decimais, 6.5 pt) e rótulos com halo + rotação
+    maps = [it for it in layout.items() if isinstance(it, QgsLayoutItemMap)]
+    grid = maps[0].grids().grid(0)
+    assert grid.annotationPrecision() == 0
+    assert grid.annotationDisplay(QgsLayoutItemMapGrid.BorderSide.Top) == QgsLayoutItemMapGrid.DisplayMode.HideAll
+    assert grid.annotationDisplay(QgsLayoutItemMapGrid.BorderSide.Left) == QgsLayoutItemMapGrid.DisplayMode.HideAll
+    assert grid.annotationDirection(QgsLayoutItemMapGrid.BorderSide.Right) == QgsLayoutItemMapGrid.AnnotationDirection.Vertical
+
+    ls = vl.labeling().settings()
+    assert ls.format().background().enabled() is False
+    assert ls.format().buffer().enabled() is True
+    assert ls.dataDefinedProperties().isActive(QgsPalLayerSettings.Property.LabelRotation) is True
+
+    # 4. Exporta PDF 300 DPI válido
+    pdf_out = str(tmp_path / "prancha_v040.pdf")
+    export_bundle_to_cartographic_pdf(
+        bundle, pdf_out, project=proj, vector_layer=vl, raster_layer=rl, include_charts=False, plugin_dir=PLUGIN_DIR, dpi=300
+    )
+    assert os.path.isfile(pdf_out) and os.path.getsize(pdf_out) > 15000
+    with open(pdf_out, "rb") as fh:
+        assert fh.read(5) == b"%PDF-"

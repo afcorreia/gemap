@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Motor de regras contextuais (v0.23.0): determina quais sensores, perfis, índices
 e opções de processamento são fisicamente compatíveis com a fonte de entrada selecionada."""
+import re as _re
 from .raster_ops import (
     ALL_INDICES_LIST,
     resolve_agronomic_profile_defaults,
@@ -39,6 +40,215 @@ INDEX_LABELS_PT = {
     "MSAVI": "MSAVI — Ajustado ao Solo Modificado (NIR)",
     "CIRE": "CIRE — Índice de Clorofila RedEdge (NIR+RE)",
 }
+
+INDEX_TECHNICAL_CATALOG = {
+    "NGRDI": {
+        "code": "NGRDI",
+        "title": "Diferença Verde-Vermelho Normalizada",
+        "formula": "(G − R) / (G + R)",
+        "rationale": "Contraste normalizado entre a reflectância verde foliar e a absorção no vermelho visível, sensível ao vigor inicial em sensores RGB.",
+        "reference": "Tucker (1979)",
+    },
+    "VARI": {
+        "code": "VARI",
+        "title": "Índice Resistente à Atmosfera no Visível",
+        "formula": "(G − R) / (G + R − B)",
+        "rationale": "Estima a fração vegetativa verde no visível usando o canal azul para compensar variações de iluminação e espalhamento atmosférico.",
+        "reference": "Gitelson et al. (2002)",
+    },
+    "GLI": {
+        "code": "GLI",
+        "title": "Índice de Folha Verde",
+        "formula": "(2G − R − B) / (2G + R + B)",
+        "rationale": "Pondera duplamente a reflectância verde frente ao vermelho e azul, diferenciando folhas verdes sadias de solo e palhada.",
+        "reference": "Louhaichi et al. (2001)",
+    },
+    "EXG": {
+        "code": "EXG",
+        "title": "Excesso de Verde",
+        "formula": "(2G − R − B) / (R + G + B)",
+        "rationale": "Realça a dominância cromática do canal verde normalizado pela intensidade total RGB, destacando cobertura vegetal ativa.",
+        "reference": "Woebbecke et al. (1995)",
+    },
+    "EXGR": {
+        "code": "EXGR",
+        "title": "Excesso Verde menos Excesso Vermelho",
+        "formula": "(2G − R − B)/(R+G+B) − (1,4R − G)/(R+G+B)",
+        "rationale": "Subtrai o excesso vermelho (ExR) do excesso verde (ExG), isolando o dossel fotossinteticamente ativo e penalizando solo exposto e palhada.",
+        "reference": "Meyer & Neto (2008)",
+    },
+    "BI": {
+        "code": "BI",
+        "title": "Índice de Brilho Superficial",
+        "formula": "√((R² + G² + B²) / 3)",
+        "rationale": "Quantifica o albedo médio no visível, evidenciando exposição de solo, umidade superficial, crostas e falhas de estande.",
+        "reference": "Escadafal (1989)",
+    },
+    "NDVI": {
+        "code": "NDVI",
+        "title": "Índice de Vegetação por Diferença Normalizada",
+        "formula": "(NIR − R) / (NIR + R)",
+        "rationale": "Explora a absorção vermelha pela clorofila e o espalhamento celular no infravermelho próximo (NIR), expressando biomassa e vigor.",
+        "reference": "Rouse et al. (1974)",
+    },
+    "GNDVI": {
+        "code": "GNDVI",
+        "title": "NDVI Verde",
+        "formula": "(NIR − G) / (NIR + G)",
+        "rationale": "Substitui o vermelho pelo verde na razão com o NIR, reduzindo saturação em dossel fechado e elevando sensibilidade à clorofila e N.",
+        "reference": "Gitelson et al. (1996)",
+    },
+    "OSAVI": {
+        "code": "OSAVI",
+        "title": "Índice Ajustado ao Solo Otimizado",
+        "formula": "1,16 · (NIR − R) / (NIR + R + 0,16)",
+        "rationale": "Aplica fator ótimo de correção de fundo (L = 0,16), reduzindo a influência do brilho do solo sob cobertura parcial do dossel.",
+        "reference": "Rondeaux et al. (1996)",
+    },
+    "SAVI": {
+        "code": "SAVI",
+        "title": "Índice de Vegetação Ajustado ao Solo",
+        "formula": "1,5 · (NIR − R) / (NIR + R + 0,5)",
+        "rationale": "Minimiza interferências espectrais de solos claros ou escuros em dosséis abertos usando fator de ajuste intermediário (L = 0,5).",
+        "reference": "Huete (1988)",
+    },
+    "MSAVI": {
+        "code": "MSAVI",
+        "title": "Índice Ajustado ao Solo Modificado",
+        "formula": "(2·NIR + 1 − √((2·NIR + 1)² − 8·(NIR − R))) / 2",
+        "rationale": "Calcula dinamicamente o fator indutivo de ajuste do solo pixel a pixel, otimizando a sensibilidade da emergência ao fechamento.",
+        "reference": "Qi et al. (1994)",
+    },
+    "NDRE": {
+        "code": "NDRE",
+        "title": "Diferença Normalizada Borda Vermelha",
+        "formula": "(NIR − RE) / (NIR + RE)",
+        "rationale": "Utiliza a borda vermelha (Red-Edge), de maior penetração foliar sem saturação precoce, diagnosticando vigor tardio e status de N.",
+        "reference": "Barnes et al. (2000)",
+    },
+    "CIRE": {
+        "code": "CIRE",
+        "title": "Índice de Clorofila Red-Edge",
+        "formula": "(NIR / RE) − 1",
+        "rationale": "Apresenta relação linear direta com o teor total de clorofila foliar do dossel pela razão NIR/Red-Edge, ideal para manejo nitrogenado.",
+        "reference": "Gitelson et al. (2003)",
+    },
+    "TEMPC": {
+        "code": "Temp °C",
+        "title": "Temperatura Radiométrica do Dossel",
+        "formula": "Tc = (DN / 100) − 273,15 (Centikelvin → °C)",
+        "rationale": "Mede a emissão termal foliar; o fechamento estomático sob déficit hídrico reduz a transpiração e eleva a temperatura do dossel.",
+        "reference": "Termografia Infravermelha",
+    },
+    "CWSI": {
+        "code": "CWSI",
+        "title": "Índice de Estresse Hídrico da Cultura",
+        "formula": "(Tc − Twet) / (Tdry − Twet) ∈ [0, 1]",
+        "rationale": "Normaliza a temperatura foliar entre dossel bem hidratado (Twet, P5) e estresse máximo (Tdry, P95), quantificando déficit hídrico.",
+        "reference": "Idso et al. (1981)",
+    },
+    "DANINHAS": {
+        "code": "Daninhas",
+        "title": "Infestação de Plantas Daninhas",
+        "formula": "Limiar = Mediana + máx(0,03; 1,5·MADn)",
+        "rationale": "Detecta reboleiras vegetativas acima da tendência central robusta sobre máscara Otsu, medindo número de focos e cobertura infestada.",
+        "reference": "Otsu (1979); Estatística Robusta",
+    },
+    "FCV": {
+        "code": "FCV%",
+        "title": "Fração de Cobertura Vegetal",
+        "formula": "FCV% = 100 · (N_veg / N_total)",
+        "rationale": "Segmenta dossel verde e solo exposto maximizando a variância interclasses (Otsu), expressando a cobertura vegetal por parcela.",
+        "reference": "Otsu (1979)",
+    },
+    "CHM": {
+        "code": "CHM",
+        "title": "Modelo Digital de Altura de Dossel",
+        "formula": "CHM = MDS − MDT",
+        "rationale": "Diferença altimétrica entre superfície do dossel e terreno, estimando altura de plantas e arquitetura estrutural.",
+        "reference": "Fotogrametria / LiDAR",
+    },
+    "LAI": {
+        "code": "LAI",
+        "title": "Índice de Área Foliar (IAF)",
+        "formula": "IAF = Área foliar (m²) / Área de solo (m²)",
+        "rationale": "Quantifica a superfície fotossintetizante por unidade de terreno, associada à interceptação luminosa e produtividade.",
+        "reference": "Watson (1947)",
+    },
+}
+
+INDEX_TECHNICAL_ALIASES = {
+    "TEMP_C": "TEMPC",
+    "TEMP_CELSIUS": "TEMPC",
+    "TEMPERATURA": "TEMPC",
+    "THERMAL": "TEMPC",
+    "TERMAL": "TEMPC",
+    "CWSI_ESTRESSE": "CWSI",
+    "DAN": "DANINHAS",
+    "DAN_PCT": "DANINHAS",
+    "DAN_CONT": "DANINHAS",
+    "PLANTAS_DANINHAS": "DANINHAS",
+    "FOCOS_DANINHAS": "DANINHAS",
+    "FCV_PCT": "FCV",
+    "COBERTURA": "FCV",
+    "IAF": "LAI",
+}
+
+_CATALOG_MATCH_ORDER = sorted(
+    list(INDEX_TECHNICAL_CATALOG.keys()) + list(INDEX_TECHNICAL_ALIASES.keys()),
+    key=len,
+    reverse=True,
+)
+
+
+def resolve_index_technical_info(index_name="", bundle=None, raster_layer=None):
+    """Resolve a ficha técnica (fórmula, base lógica e referência) correspondente ao índice da prancha."""
+    candidates = []
+    if index_name:
+        candidates.append(str(index_name))
+    if isinstance(bundle, dict):
+        if bundle.get("index_name"):
+            candidates.append(str(bundle["index_name"]))
+        if raster_layer is not None and hasattr(raster_layer, "name"):
+            candidates.append(str(raster_layer.name() or ""))
+        for r_it in (bundle.get("results") or []):
+            if isinstance(r_it, dict) and r_it.get("variable"):
+                candidates.append(str(r_it["variable"]))
+                break
+        proc_vars = ((bundle.get("provenance") or {}).get("processing_params") or {}).get("variables") or []
+        for pv in proc_vars:
+            candidates.append(str(pv))
+    elif raster_layer is not None and hasattr(raster_layer, "name"):
+        candidates.append(str(raster_layer.name() or ""))
+
+    fallback_tok = ""
+    for raw in candidates:
+        tok = _re.sub(r"_(?:20\d{6}|\d{6})(?:_a_\d{6})?$", "", str(raw or "").strip()).upper()
+        tok = _re.sub(r"_(?:MED|MDN|DP|MIN|MAX|P10|P90|IUD|P_ALTO|P_MEDIO|P_BAIXO)$", "", tok)
+        tok_clean = _re.sub(r"[^A-Z0-9_]+", "_", tok).strip("_")
+        if not tok_clean:
+            continue
+        if not fallback_tok and tok_clean not in ("INDICE", "INDICES", "MULTI", "PLANILHA", "PARCELAS"):
+            fallback_tok = tok_clean
+
+        if tok_clean in INDEX_TECHNICAL_CATALOG:
+            return dict(INDEX_TECHNICAL_CATALOG[tok_clean])
+        if tok_clean in INDEX_TECHNICAL_ALIASES:
+            return dict(INDEX_TECHNICAL_CATALOG[INDEX_TECHNICAL_ALIASES[tok_clean]])
+
+        for key in _CATALOG_MATCH_ORDER:
+            if _re.search(rf"(?:^|_){_re.escape(key)}(?:_|$)", tok_clean):
+                canon = INDEX_TECHNICAL_ALIASES.get(key, key)
+                return dict(INDEX_TECHNICAL_CATALOG[canon])
+
+    clean_label = fallback_tok or "INDICE"
+    return {
+        "code": clean_label,
+        "title": f"Variável Espacial ({clean_label})",
+        "formula": "Raster analítico contínuo pré-processado (02D)",
+        "rationale": "Estatística zonal e classificação espacial em zonas de desempenho agronômico.",
+        "reference": "GEMAP SR1",
+    }
 
 _ORBITAL_MS_INDICES = ("OSAVI", "NDVI", "GNDVI", "NDRE", "SAVI", "MSAVI", "CIRE")
 

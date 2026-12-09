@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Assistente Contextual de Estatística e Relatórios (Etapas 3A, 3B e 3C) — GEMAP SR1 v0.30.0."""
+"""Assistente Contextual de Estatística e Relatórios (Etapas 3A, 3B e 3C) — GEMAP SR1 v0.40.0."""
 import os
 import processing
 from qgis.PyQt.QtCore import Qt
@@ -38,9 +38,13 @@ from ..core.qt_compat import (
     load_project_setting,
     save_project_setting,
 )
+from ..core.report_bundle import (
+    load_persisted_study_metadata,
+    save_persisted_study_metadata,
+)
 from ..core.stats_ops import STRUCTURAL_NON_RESPONSE_FIELDS
 from ..core.vector_ops import infer_vector_area_mode
-from ..core.version import PLUGIN_TITLE
+from ..core.version import INSTITUTION_SHORT, PLUGIN_TITLE
 from ..processing.algorithms import EXPERIMENTAL_DESIGNS_LIST
 from .styles import action_btn_stylesheet, is_dark_theme, step_box_stylesheet
 
@@ -285,6 +289,25 @@ class GemapStatsExecutionDialog(QDialog):
         grp_out.setStyleSheet(step_box_stylesheet("#157006", self._dark))
         o_lay = QVBoxLayout(grp_out)
 
+        row_resp = QHBoxLayout()
+        row_resp.addWidget(QLabel("Responsável técnico:"))
+        self.txt_responsavel = QLineEdit()
+        saved_meta = load_persisted_study_metadata()
+        self.txt_responsavel.setText(saved_meta.get("responsavel", ""))
+        self.txt_responsavel.setPlaceholderText(
+            "Ex.: Prof. Dr. Arlindo Fabrício Corrêia / Nome do responsável técnico"
+        )
+        row_resp.addWidget(self.txt_responsavel, 1)
+        o_lay.addLayout(row_resp)
+
+        row_inst = QHBoxLayout()
+        row_inst.addWidget(QLabel("Instituição de pesquisa:"))
+        self.txt_instituicao = QLineEdit()
+        self.txt_instituicao.setText(saved_meta.get("instituicao", INSTITUTION_SHORT))
+        self.txt_instituicao.setPlaceholderText("Ex.: GEMAP / CCA / Unioeste — ou instituição parceira")
+        row_inst.addWidget(self.txt_instituicao, 1)
+        o_lay.addLayout(row_inst)
+
         self.chk_show_report = QCheckBox("Abrir painel interativo de relatório (com botões PDF Cartográfico e Compositor QGIS)")
         self.chk_show_report.setChecked(True)
         self.chk_gen_charts = QCheckBox("Gerar gráficos 300 DPI")
@@ -454,6 +477,8 @@ class GemapStatsExecutionDialog(QDialog):
         eff_out = str(out_dir if out_dir is not None else self.txt_out_dir.text()).strip()
         alg_id = self.meta["alg_id"]
         common = {
+            "STUDY_RESPONSIBLE": self.txt_responsavel.text().strip(),
+            "STUDY_INSTITUTION": self.txt_instituicao.text().strip(),
             "SHOW_INTERACTIVE_REPORT": self.chk_show_report.isChecked(),
             "GENERATE_CHARTS": self.chk_gen_charts.isChecked(),
             "AUTO_EXPORT_PDF": self.chk_auto_pdf.isChecked(),
@@ -537,6 +562,13 @@ class GemapStatsExecutionDialog(QDialog):
             self.txt_out_dir.setText(out_dir)
 
         save_project_setting("last_stats_output_dir", out_dir, scope="gemap_sr1")
+        resp_txt = self.txt_responsavel.text().strip()
+        inst_txt = self.txt_instituicao.text().strip()
+        meta_now = load_persisted_study_metadata()
+        if meta_now.get("responsavel", "") != resp_txt or meta_now.get("instituicao", "") != inst_txt:
+            meta_now["responsavel"] = resp_txt
+            meta_now["instituicao"] = inst_txt
+            save_persisted_study_metadata(meta_now)
         alg_id, params = self.build_parameters(out_dir=out_dir)
         if self.mode_key in ("experimental", "talhoes") and not params.get("INPUT_LAYER"):
             QMessageBox.warning(self, "GEMAP SR1", "Selecione uma camada vetorial válida.")

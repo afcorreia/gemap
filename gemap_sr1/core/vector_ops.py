@@ -3,9 +3,13 @@ import math
 import random
 import processing
 from qgis.core import (
+    Qgis,
     QgsCategorizedSymbolRenderer,
     QgsCoordinateReferenceSystem,
     QgsDistanceArea,
+    QgsExpression,
+    QgsExpressionContext,
+    QgsExpressionContextUtils,
     QgsFeature,
     QgsFields,
     QgsFillSymbol,
@@ -20,6 +24,7 @@ from qgis.core import (
     QgsTextBackgroundSettings,
     QgsTextBufferSettings,
     QgsTextFormat,
+    QgsUnitTypes,
     QgsVectorLayerSimpleLabeling,
 )
 from qgis.PyQt.QtCore import QSizeF
@@ -27,6 +32,7 @@ from qgis.PyQt.QtGui import QColor, QFont
 from .qt_compat import (
     LABEL_MULTILINE_LEFT,
     WKB_POLYGON,
+    _resolve_enum_chain,
     create_memory_layer_preserve_crs,
     make_qgs_field,
 )
@@ -184,12 +190,202 @@ def configure_fast_layer_rendering(vlayer):
     vlayer.updateExtents()
 
 
-def _safe_label_expression(fnames, metric_name=None):
+def _q_expr_lit(col_name):
+    return str(col_name or "").replace("'", "''")
+
+
+def _prefixed_id_expr(col_name, digit_prefix=None):
+    qcol = _q_expr_lit(col_name)
+    raw = f"trim(coalesce(to_string(attribute('{qcol}')), ''))"
+    if not digit_prefix:
+        return raw
+    qp = _q_expr_lit(digit_prefix)
+    return f"CASE WHEN regexp_match({raw}, '^[0-9]+$') > 0 THEN '{qp}' || {raw} ELSE {raw} END"
+
+
+def _has_non_empty_values(vlayer, col_name, sample_n=25):
+    if not vlayer or not vlayer.isValid() or col_name not in vlayer.fields().names():
+        return False
+    try:
+        for i, ft in enumerate(vlayer.getFeatures()):
+            if i >= int(sample_n):
+                break
+            v = ft[col_name]
+            if v is not None:
+                s = str(v).strip()
+                if s and s.upper() != "NULL":
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _resolve_metric_prefix(fnames, metric_name=None, variables=None):
+    fset = set(fnames)
+    med_bases = [fn[:-4] for fn in fnames if fn.endswith("_Med") and len(fn) > 4]
+    if metric_name:
+        m_clean = str(metric_name).strip()
+        if f"{m_clean}_Med" in fset:
+            return m_clean
+        m_low = m_clean.lower()
+        for base in med_bases:
+            if base.lower() == m_low:
+                return base
+    for var in (variables or []):
+        vs = str(var or "").strip()
+        for suf in ("_Med", "_Mdn", "_P90", "_P10", "_IUD", "_P_Alto", "_P_Medio", "_P_Baixo"):
+            if vs.endswith(suf) and len(vs) > len(suf):
+                cand = vs[:-len(suf)]
+                if f"{cand}_Med" in fset or f"{cand}_P_Alto" in fset:
+                    return cand
+    if med_bases:
+        return med_bases[0]
+    for fn in fnames:
+        if fn.endswith("_P_Alto") and len(fn) > 7:
+            return fn[:-7]
+    return None
+
+
+def build_compact_plot_label_expression(vlayer, metric_name=None, label_context=None):
+    """Monta expressão QGIS compacta: Identificação contextual (Tratamento/Bloco ou Talhão) + Média + Classes A/M/B."""
+    if not vlayer or not vlayer.isValid():
+        return None, False
+
+    fnames = list(vlayer.fields().names())
+    fset = set(fnames)
+    ctx = label_context if isinstance(label_context, dict) else {}
+    scope = str(ctx.get("scope") or "").upper()
+    params = ctx.get("processing_params") if isinstance(ctx.get("processing_params"), dict) else {}
+
+    is_talhao = (scope == "TALHOES") or (
+        scope not in ("EXPERIMENTAL",) and infer_vector_area_mode(vlayer) == "TALHAO"
+    )
+
+    id_expr = None
+    if is_talhao:
+        id_col = None
+        req_fc = str(params.get("field_id_col") or "").strip()
+        if req_fc and req_fc in fset:
+            id_col = req_fc
+        else:
+            for cand in ("Talhao", "TALHAO", "Nome", "Codigo", "Plot_ID", "ID", "id"):
+                if cand in fset:
+                    id_col = cand
+                    break
+        if id_col:
+            id_expr = _prefixed_id_expr(id_col, digit_prefix=None)
+    else:
+        design_code = params.get("design_code")
+        fa_col = str(params.get("factor_a_field") or "Fator_A").strip()
+        fb_col = str(params.get("factor_b_field") or "Fator_B").strip()
+        use_factors = (
+            (design_code in (3, 4, 5, 6) and fa_col in fset and fb_col in fset)
+            or (
+                design_code is None
+                and fa_col in fset
+                and fb_col in fset
+                and _has_non_empty_values(vlayer, fa_col)
+                and _has_non_empty_values(vlayer, fb_col)
+            )
+        )
+
+        # Expressão de tratamento base
+        t_col = None
+        req_tf = str(params.get("treat_field") or "").strip()
+        if req_tf and req_tf in fset:
+            t_col = req_tf
+        else:
+            for cand in ("Tratamento", "Trat_Cod", "Codigo", "Plot_ID"):
+                if cand in fset:
+                    t_col = cand
+                    break
+
+        t_fallback_expr = None
+        if t_col:
+            t_pref = "T" if t_col in (req_tf, "Tratamento", "Trat_Cod") else None
+            t_fallback_expr = _prefixed_id_expr(t_col, digit_prefix=t_pref)
+
+        if use_factors:
+            fa_e = _prefixed_id_expr(fa_col, digit_prefix=None)
+            fb_e = _prefixed_id_expr(fb_col, digit_prefix=None)
+            if t_fallback_expr:
+                t_expr = f"CASE WHEN length({fa_e}) > 0 AND length({fb_e}) > 0 THEN ({fa_e}) || '×' || ({fb_e}) ELSE ({t_fallback_expr}) END"
+            else:
+                t_expr = f"CASE WHEN length({fa_e}) > 0 AND length({fb_e}) > 0 THEN ({fa_e}) || '×' || ({fb_e}) ELSE coalesce({fa_e}, {fb_e}, '') END"
+        else:
+            t_expr = t_fallback_expr
+
+        # Expressão de bloco / posição DQL
+        b_expr = None
+        if design_code == 2:
+            rf = str(params.get("row_field") or "Linha").strip()
+            cf = str(params.get("col_field") or "Coluna").strip()
+            if rf in fset and cf in fset:
+                re = _prefixed_id_expr(rf, digit_prefix="L")
+                ce = _prefixed_id_expr(cf, digit_prefix="C")
+                b_expr = f"CASE WHEN length({re}) > 0 AND length({ce}) > 0 THEN ({re}) || '-' || ({ce}) ELSE '' END"
+        elif design_code not in (0, 3):
+            bf_col = str(params.get("block_field") or "").strip()
+            if not bf_col or bf_col not in fset:
+                bf_col = "Bloco" if "Bloco" in fset else ""
+            if bf_col and bf_col in fset:
+                b_expr = _prefixed_id_expr(bf_col, digit_prefix="B")
+
+        if t_expr and b_expr:
+            id_expr = (
+                f"CASE WHEN length({t_expr}) > 0 AND length({b_expr}) > 0 "
+                f"THEN ({t_expr}) || ' • ' || ({b_expr}) "
+                f"WHEN length({t_expr}) > 0 THEN ({t_expr}) ELSE ({b_expr}) END"
+            )
+        else:
+            id_expr = t_expr or b_expr
+
+    if not id_expr:
+        if "Rotulo" in fset:
+            return "Rotulo", False
+        return None, False
+
+    base_m = _resolve_metric_prefix(fnames, metric_name=metric_name, variables=params.get("variables"))
+    line1 = id_expr
+    if base_m and f"{base_m}_Med" in fset:
+        qm = _q_expr_lit(f"{base_m}_Med")
+        med_expr = (
+            f"CASE WHEN attribute('{qm}') IS NOT NULL THEN ' (' || "
+            f"replace(CASE WHEN abs(attribute('{qm}')) >= 10 THEN format_number(attribute('{qm}'), 1) "
+            f"ELSE format_number(attribute('{qm}'), 3) END, '.', ',') || ')' ELSE '' END"
+        )
+        line1 = f"({id_expr}) || ({med_expr})"
+
+    line2 = None
+    if base_m and all(f"{base_m}_{s}" in fset for s in ("P_Alto", "P_Medio", "P_Baixo")):
+        qa = _q_expr_lit(f"{base_m}_P_Alto")
+        qm2 = _q_expr_lit(f"{base_m}_P_Medio")
+        qb = _q_expr_lit(f"{base_m}_P_Baixo")
+        line2 = (
+            f"CASE WHEN attribute('{qa}') IS NOT NULL THEN "
+            f"'A:' || format_number(attribute('{qa}'), 0) || '% M:' || "
+            f"format_number(attribute('{qm2}'), 0) || '% B:' || "
+            f"format_number(attribute('{qb}'), 0) || '%' ELSE '' END"
+        )
+    elif "Dan_Cont" in fset and "Dan_Pct" in fset:
+        line2 = (
+            "CASE WHEN attribute('Dan_Cont') IS NOT NULL THEN "
+            "'Focos:' || to_string(attribute('Dan_Cont')) || ' Cob:' || "
+            "replace(format_number(attribute('Dan_Pct'), 1), '.', ',') || '%' ELSE '' END"
+        )
+
+    if line2:
+        full_expr = f"CASE WHEN length({line2}) > 0 THEN ({line1}) || '\\n' || ({line2}) ELSE ({line1}) END"
+        return full_expr, True
+    return line1, True
+
+
+def _safe_label_expression(fnames, metric_name=None, allow_rotulo=True):
     """Monta expressão QGIS segura usando attribute(...) sem falhar se colunas opcionais não existirem."""
-    if "Rotulo" in fnames:
+    if allow_rotulo and "Rotulo" in fnames:
         return "Rotulo", False
     if metric_name and f"{metric_name}_Med" in fnames:
-        safe_m = str(metric_name).replace("'", "''")
+        safe_m = _q_expr_lit(metric_name)
         expr = (
             "coalesce(to_string(attribute('Tratamento')), to_string(attribute('Talhao')), to_string(attribute('Codigo')), '') "
             "|| '\\n' || replace(format_number(attribute('" + safe_m + "_Med'), 3), '.', ',')"
@@ -202,6 +398,381 @@ def _safe_label_expression(fnames, metric_name=None):
     if "Codigo" in fnames:
         return "to_string(attribute('Codigo'))", True
     return None, False
+
+
+def _is_polygon_vector_layer(vlayer):
+    if not vlayer or not vlayer.isValid():
+        return False
+    poly_geom = _resolve_enum_chain((Qgis, "GeometryType.Polygon"))
+    try:
+        if poly_geom is not None and vlayer.geometryType() == poly_geom:
+            return True
+    except Exception:
+        pass
+    try:
+        return int(vlayer.geometryType()) == 2
+    except Exception:
+        return False
+
+
+def _quantile_sorted(values, q=0.25):
+    if not values:
+        return 0.0
+    s = sorted(values)
+    idx = max(0.0, min(float(len(s) - 1), float(q) * float(len(s) - 1)))
+    lo = int(math.floor(idx))
+    hi = int(math.ceil(idx))
+    if lo == hi:
+        return float(s[lo])
+    frac = idx - lo
+    return float(s[lo]) * (1.0 - frac) + float(s[hi]) * frac
+
+
+def _sample_rendered_label_shape(vlayer, lbl_field, is_expr, max_features=60):
+    """Amostra até max_features feições para medir (max_lines, max_chars) do rótulo real."""
+    fallback = (2, 17)
+    if not vlayer or not vlayer.isValid() or not lbl_field:
+        return fallback
+
+    max_lines = 0
+    max_chars = 0
+    expr = None
+    ctx = None
+    if is_expr:
+        try:
+            expr = QgsExpression(str(lbl_field))
+            ctx = QgsExpressionContext()
+            ctx.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(vlayer))
+            if expr.hasParserError():
+                return fallback
+        except Exception:
+            return fallback
+
+    fnames = set(vlayer.fields().names())
+    try:
+        for i, ft in enumerate(vlayer.getFeatures()):
+            if i >= int(max_features):
+                break
+            txt = ""
+            if is_expr and expr is not None and ctx is not None:
+                ctx.setFeature(ft)
+                val = expr.evaluate(ctx)
+                txt = "" if val is None else str(val)
+            elif lbl_field in fnames:
+                val = ft[lbl_field]
+                txt = "" if val is None else str(val)
+            txt = txt.strip()
+            if not txt:
+                continue
+            lns = [ln for ln in txt.splitlines() if ln.strip() != ""]
+            if not lns:
+                continue
+            max_lines = max(max_lines, len(lns))
+            max_chars = max(max_chars, max(len(ln) for ln in lns))
+    except Exception:
+        return fallback
+
+    if max_lines <= 0 or max_chars <= 0:
+        return fallback
+    return max(1, max_lines), max(3, max_chars)
+
+
+def _analyze_oriented_plot_geometry(vlayer):
+    """Analisa dimensões reais (largura, comprimento, razão de aspecto e inclinação) via orientedMinimumBoundingBox."""
+    short_widths = []
+    long_lengths = []
+    bb_widths = []
+    bb_heights = []
+    aspects = []
+    abs_tilts = []
+
+    if vlayer and vlayer.isValid():
+        try:
+            for i, ft in enumerate(vlayer.getFeatures()):
+                if i >= 300:
+                    break
+                g = ft.geometry()
+                if not g or g.isEmpty():
+                    continue
+                bb = g.boundingBox()
+                if bb.width() <= 0.0 or bb.height() <= 0.0:
+                    continue
+                bb_widths.append(float(bb.width()))
+                bb_heights.append(float(bb.height()))
+
+                short_mu = min(float(bb.width()), float(bb.height()))
+                long_mu = max(float(bb.width()), float(bb.height()))
+                ombb_ang = 0.0 if float(bb.height()) >= float(bb.width()) else 90.0
+                try:
+                    _ombb_g, _area, ang, ow, oh = g.orientedMinimumBoundingBox()
+                    if ow > 0.0 and oh > 0.0:
+                        if ow <= oh:
+                            short_mu, long_mu = float(ow), float(oh)
+                            ombb_ang = float(ang)
+                        else:
+                            short_mu, long_mu = float(oh), float(ow)
+                            ombb_ang = (float(ang) + 90.0) % 180.0
+                except Exception:
+                    pass
+
+                rot_deg = (ombb_ang % 180.0) - 90.0
+                short_widths.append(short_mu)
+                long_lengths.append(long_mu)
+                aspects.append(long_mu / max(1e-12, short_mu))
+                abs_tilts.append(abs(rot_deg))
+        except Exception:
+            pass
+
+    if not short_widths:
+        return {
+            "short_mu": 0.0,
+            "long_mu": 0.0,
+            "bb_w_mu": 0.0,
+            "bb_h_mu": 0.0,
+            "med_aspect": 1.0,
+            "med_tilt": 0.0,
+            "use_rotation": False,
+        }
+
+    med_aspect = _quantile_sorted(aspects, 0.5)
+    med_tilt = _quantile_sorted(abs_tilts, 0.5)
+    use_rot = bool(
+        (med_aspect >= 1.28 and 10.0 <= med_tilt <= 80.0)
+        or (med_aspect >= 1.85 and med_tilt > 80.0)
+    )
+    return {
+        "short_mu": _quantile_sorted(short_widths, 0.25),
+        "long_mu": _quantile_sorted(long_lengths, 0.25),
+        "bb_w_mu": _quantile_sorted(bb_widths, 0.25),
+        "bb_h_mu": _quantile_sorted(bb_heights, 0.25),
+        "med_aspect": med_aspect,
+        "med_tilt": med_tilt,
+        "use_rotation": use_rot,
+    }
+
+
+def compute_optimal_plot_label_point_size(
+    vlayer,
+    view_extent=None,
+    target_w_mm=193.5,
+    target_h_mm=183.5,
+    n_lines=2,
+    n_chars=17,
+    min_pt=2.8,
+    max_pt=7.2,
+    geom_info=None,
+):
+    """Calcula o tamanho de fonte em pontos (pt) a partir das dimensões orientadas reais de cada parcela."""
+    if not vlayer or not vlayer.isValid():
+        return round(min(max_pt, 6.2), 2), 18.0, 18.0
+
+    gi = geom_info if isinstance(geom_info, dict) else _analyze_oriented_plot_geometry(vlayer)
+    if gi.get("short_mu", 0.0) <= 0.0 or gi.get("long_mu", 0.0) <= 0.0:
+        return round(min(max_pt, 6.2), 2), 18.0, 18.0
+
+    ext = view_extent if (view_extent is not None and not view_extent.isEmpty()) else vlayer.extent()
+    if ext is None or ext.isEmpty() or ext.width() <= 0.0 or ext.height() <= 0.0:
+        return round(min(max_pt, 6.2), 2), 18.0, 18.0
+
+    ext_w = float(ext.width())
+    ext_h = float(ext.height())
+    if view_extent is None:
+        ext_w *= 1.12
+        ext_h *= 1.12
+
+    mm_per_mu = min(float(target_w_mm) / max(1e-12, ext_w), float(target_h_mm) / max(1e-12, ext_h))
+    short_mm = gi["short_mu"] * mm_per_mu
+    long_mm = gi["long_mu"] * mm_per_mu
+
+    if gi.get("use_rotation"):
+        usable_w_mm = max(1.4, long_mm * 0.80)
+        usable_h_mm = max(1.2, short_mm * 0.72)
+    else:
+        eff_w_mu = min(gi["bb_w_mu"], gi["long_mu"])
+        eff_h_mu = min(gi["bb_h_mu"], gi["long_mu"])
+        if gi.get("med_tilt", 0.0) >= 10.0:
+            cap_mu = gi["short_mu"] * 1.15
+            if eff_w_mu > cap_mu and eff_h_mu > cap_mu:
+                eff_w_mu = cap_mu
+                eff_h_mu = cap_mu
+        usable_w_mm = max(1.4, eff_w_mu * mm_per_mu * 0.80)
+        usable_h_mm = max(1.2, eff_h_mu * mm_per_mu * 0.72)
+
+    pt_w = usable_w_mm / (max(3, int(n_chars)) * 0.58 * 0.35278)
+    pt_h = usable_h_mm / (max(1, int(n_lines)) * 1.28 * 0.35278)
+    opt_pt = max(float(min_pt), min(float(max_pt), min(pt_w, pt_h)))
+    return round(opt_pt, 2), short_mm, long_mm
+
+
+def configure_plot_layer_labeling(
+    vlayer,
+    metric_name=None,
+    view_extent=None,
+    target_w_mm=200.0,
+    target_h_mm=165.0,
+    preserve_existing_field=False,
+    label_context=None,
+):
+    """Configura rotulagem transparente com halo fino, alinhamento orientado e identificação + classes compactas."""
+    if not _is_polygon_vector_layer(vlayer):
+        return False
+
+    fnames = list(vlayer.fields().names())
+    lbl_field, is_expr = None, False
+    if preserve_existing_field and vlayer.labeling() is not None:
+        try:
+            old_s = vlayer.labeling().settings()
+            old_fn = str(old_s.fieldName or "").strip() if old_s is not None else ""
+            # Mantém apenas fórmulas personalizadas pelo usuário; rótulos padrão/legados evoluem para o formato v0.32.1
+            if old_fn and old_fn != "Rotulo" and "attribute('" not in old_fn:
+                lbl_field = old_fn
+                is_expr = bool(old_s.isExpression)
+        except Exception:
+            lbl_field, is_expr = None, False
+
+    if not lbl_field:
+        lbl_field, is_expr = build_compact_plot_label_expression(
+            vlayer, metric_name=metric_name, label_context=label_context
+        )
+    if not lbl_field:
+        return False
+
+    geom_info = _analyze_oriented_plot_geometry(vlayer)
+    n_lines, n_chars = _sample_rendered_label_shape(vlayer, lbl_field, is_expr)
+
+    opt_pt, _short_mm, _long_mm = compute_optimal_plot_label_point_size(
+        vlayer,
+        view_extent=view_extent,
+        target_w_mm=target_w_mm,
+        target_h_mm=target_h_mm,
+        n_lines=n_lines,
+        n_chars=n_chars,
+        geom_info=geom_info,
+    )
+
+    ls = QgsPalLayerSettings()
+    ls.fieldName = lbl_field
+    ls.isExpression = bool(is_expr)
+    ls.enabled = True
+
+    over_pt = _resolve_enum_chain(
+        (QgsPalLayerSettings, "Placement.OverPoint"),
+        (QgsPalLayerSettings, "OverPoint"),
+    )
+    if over_pt is not None:
+        try:
+            ls.placement = over_pt
+        except Exception:
+            pass
+    try:
+        ls.centroidWhole = True
+        ls.centroidInside = True
+    except Exception:
+        pass
+
+    multi_center = _resolve_enum_chain(
+        (QgsPalLayerSettings, "MultiLineAlign.MultiCenter"),
+        (QgsPalLayerSettings, "MultiCenter"),
+    )
+    target_align = multi_center if multi_center is not None else LABEL_MULTILINE_LEFT
+    if target_align is not None:
+        try:
+            ls.multilineAlign = target_align
+        except Exception:
+            pass
+
+    try:
+        ls.displayAll = True
+    except Exception:
+        pass
+    try:
+        ls.obstacle = False
+    except Exception:
+        pass
+    try:
+        ps = ls.placementSettings()
+        ov_allow = _resolve_enum_chain((Qgis, "LabelOverlapHandling.AllowOverlapIfRequired"))
+        if ov_allow is not None and hasattr(ps, "setOverlapHandling"):
+            ps.setOverlapHandling(ov_allow)
+        if hasattr(ps, "setAllowDegradedPlacement"):
+            ps.setAllowDegradedPlacement(True)
+        ls.setPlacementSettings(ps)
+    except Exception:
+        pass
+
+    use_rot = bool(geom_info.get("use_rotation"))
+    has_xy_cols = ("Label_X" in fnames and "Label_Y" in fnames)
+    if has_xy_cols or use_rot:
+        props = QgsPropertyCollection("lbl_props")
+
+        def _set_pal_prop(prop_key, qprop):
+            try:
+                attr = getattr(QgsPalLayerSettings, prop_key, None)
+                if attr is None and hasattr(QgsPalLayerSettings, "Property"):
+                    attr = getattr(QgsPalLayerSettings.Property, prop_key, None)
+                if attr is not None:
+                    props.setProperty(attr, qprop)
+            except Exception:
+                pass
+
+        if has_xy_cols:
+            _set_pal_prop("PositionX", QgsProperty.fromField("Label_X"))
+            _set_pal_prop("PositionY", QgsProperty.fromField("Label_Y"))
+        elif use_rot:
+            _set_pal_prop("PositionX", QgsProperty.fromExpression("x(point_on_surface($geometry))"))
+            _set_pal_prop("PositionY", QgsProperty.fromExpression("y(point_on_surface($geometry))"))
+
+        _set_pal_prop("Hali", QgsProperty.fromValue("Center"))
+        _set_pal_prop("Vali", QgsProperty.fromValue("Half"))
+        _set_pal_prop("AlwaysShow", QgsProperty.fromValue(True))
+        if use_rot:
+            _set_pal_prop(
+                "LabelRotation",
+                QgsProperty.fromExpression(
+                    "(main_angle($geometry) - floor(main_angle($geometry) / 180.0) * 180.0) - 90.0"
+                ),
+            )
+        ls.setDataDefinedProperties(props)
+
+    tf = QgsTextFormat()
+    fnt = QFont("DejaVu Sans")
+    fnt.setBold(opt_pt >= 3.6)
+    fnt.setPointSizeF(opt_pt)
+    tf.setFont(fnt)
+    pts_unit = _resolve_enum_chain(
+        (QgsUnitTypes, "RenderUnit.Points"),
+        (QgsUnitTypes, "RenderPoints"),
+    )
+    if pts_unit is not None:
+        try:
+            tf.setSizeUnit(pts_unit)
+        except Exception:
+            pass
+    tf.setSize(opt_pt)
+    tf.setColor(QColor("#111111"))
+
+    bf = QgsTextBufferSettings()
+    bf.setEnabled(True)
+    bf.setSize(0.68 if opt_pt >= 4.5 else 0.48)
+    bf.setColor(QColor("#FFFFFF"))
+    try:
+        bf.setOpacity(0.88)
+    except Exception:
+        pass
+    tf.setBuffer(bf)
+
+    # Sem retângulo branco opaco: limpa qualquer fundo herdado para exibir o mapa do índice integralmente
+    try:
+        bg = QgsTextBackgroundSettings()
+        bg.setEnabled(False)
+        tf.setBackground(bg)
+    except Exception:
+        pass
+
+    ls.setFormat(tf)
+    vlayer.setLabeling(QgsVectorLayerSimpleLabeling(ls))
+    vlayer.setLabelsEnabled(True)
+    return True
 
 
 def apply_plot_summary_style(vlayer, metric_name=None, enable_labels=True):
@@ -217,72 +788,15 @@ def apply_plot_summary_style(vlayer, metric_name=None, enable_labels=True):
     vlayer.setRenderer(QgsSingleSymbolRenderer(sym))
 
     if enable_labels:
-        fnames = vlayer.fields().names()
-        lbl_field, is_expr = _safe_label_expression(fnames, metric_name=metric_name)
-
-        if lbl_field:
-            ls = QgsPalLayerSettings()
-            ls.fieldName = lbl_field
-            ls.isExpression = is_expr
-            ls.enabled = True
-
-            if LABEL_MULTILINE_LEFT is not None:
-                try:
-                    ls.multilineAlign = LABEL_MULTILINE_LEFT
-                except Exception:
-                    pass
-
-            if "Label_X" in fnames and "Label_Y" in fnames:
-                props = QgsPropertyCollection("lbl_props")
-                for prop_key, fld_nm, is_field in [
-                    ("PositionX", "Label_X", True),
-                    ("PositionY", "Label_Y", True),
-                    ("Hali", "Center", False),
-                    ("Vali", "Half", False),
-                ]:
-                    try:
-                        attr = getattr(QgsPalLayerSettings, prop_key, None)
-                        if attr is None and hasattr(QgsPalLayerSettings, "Property"):
-                            attr = getattr(QgsPalLayerSettings.Property, prop_key, None)
-                        if attr is not None:
-                            qprop = (
-                                QgsProperty.fromField(fld_nm)
-                                if is_field
-                                else QgsProperty.fromValue(fld_nm)
-                            )
-                            props.setProperty(attr, qprop)
-                    except Exception:
-                        pass
-                ls.setDataDefinedProperties(props)
-
-            tf = QgsTextFormat()
-            fnt = QFont("Sans Serif", 8)
-            fnt.setBold(True)
-            tf.setFont(fnt)
-            tf.setSize(8.5)
-            tf.setColor(QColor("#111111"))
-
-            bf = QgsTextBufferSettings()
-            bf.setEnabled(True)
-            bf.setSize(0.75)
-            bf.setColor(QColor("#FFFFFF"))
-            tf.setBuffer(bf)
-
-            try:
-                bg = QgsTextBackgroundSettings()
-                bg.setEnabled(True)
-                bg.setFillColor(QColor(255, 255, 255, 215))
-                bg.setStrokeColor(QColor(55, 58, 104, 190))
-                bg.setStrokeWidth(0.18)
-                bg.setSizeBuffer(QSizeF(1.2, 0.8))
-                tf.setBackground(bg)
-            except Exception:
-                pass
-
-            ls.setFormat(tf)
-            vlayer.setLabeling(QgsVectorLayerSimpleLabeling(ls))
-            vlayer.setLabelsEnabled(True)
-        else:
+        ok = configure_plot_layer_labeling(
+            vlayer,
+            metric_name=metric_name,
+            view_extent=None,
+            target_w_mm=200.0,
+            target_h_mm=165.0,
+            preserve_existing_field=False,
+        )
+        if not ok:
             vlayer.setLabelsEnabled(False)
     else:
         vlayer.setLabelsEnabled(False)

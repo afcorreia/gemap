@@ -8,6 +8,7 @@ from qgis.PyQt.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -27,9 +28,11 @@ from ..core.qt_compat import exec_dialog
 from ..core.report_bundle import (
     build_clean_report_stem,
     create_report_bundle,
+    load_persisted_study_metadata,
+    save_persisted_study_metadata,
     save_report_bundle_json,
 )
-from ..core.version import PLUGIN_TITLE
+from ..core.version import INSTITUTION_SHORT, PLUGIN_TITLE
 
 
 class RelatorioTalhoesDialog(QDialog):
@@ -317,6 +320,34 @@ class RelatorioTalhoesDialog(QDialog):
 
         lay.addWidget(tabs, 1)
 
+        opt_row = QHBoxLayout()
+        lbl_resp = QLabel("Responsável técnico:")
+        lbl_resp.setStyleSheet("font-weight: bold;")
+        self.txt_responsavel = QLineEdit()
+        self.txt_responsavel.setPlaceholderText("Ex.: Prof. Dr. Arlindo Fabrício Corrêia")
+        saved_meta_ui = load_persisted_study_metadata()
+        cur_resp = (
+            ((self.report_bundle or {}).get("study_metadata") or {}).get("responsavel")
+            or saved_meta_ui.get("responsavel", "")
+        )
+        self.txt_responsavel.setText(str(cur_resp or "").strip())
+
+        lbl_inst = QLabel("Instituição:")
+        lbl_inst.setStyleSheet("font-weight: bold;")
+        self.txt_instituicao = QLineEdit()
+        self.txt_instituicao.setPlaceholderText("Ex.: GEMAP / CCA / Unioeste")
+        cur_inst = (
+            ((self.report_bundle or {}).get("study_metadata") or {}).get("instituicao")
+            or saved_meta_ui.get("instituicao", INSTITUTION_SHORT)
+        )
+        self.txt_instituicao.setText(str(cur_inst or "").strip())
+
+        opt_row.addWidget(lbl_resp)
+        opt_row.addWidget(self.txt_responsavel, 1)
+        opt_row.addWidget(lbl_inst)
+        opt_row.addWidget(self.txt_instituicao, 1)
+        lay.addLayout(opt_row)
+
         btn_row = QHBoxLayout()
         btn_open_dir = QPushButton("Abrir Pasta")
         btn_open_dir.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.out_dir)))
@@ -355,11 +386,32 @@ class RelatorioTalhoesDialog(QDialog):
         sel_fields = list({str(r.get("field_label", "")) for r in sel_items}) if self.mode_code == 0 else None
         return sel_items, sel_vars, sel_fields
 
+    def _sync_responsible_to_bundle(self):
+        resp_val = self.txt_responsavel.text().strip() if hasattr(self, "txt_responsavel") else ""
+        inst_val = self.txt_instituicao.text().strip() if hasattr(self, "txt_instituicao") else ""
+        meta = dict(load_persisted_study_metadata())
+        existing_meta = (self.report_bundle or {}).get("study_metadata")
+        if isinstance(existing_meta, dict):
+            meta.update({k: v for k, v in existing_meta.items() if v is not None})
+        meta["responsavel"] = resp_val
+        if hasattr(self, "txt_instituicao"):
+            meta["instituicao"] = inst_val
+        saved_meta = save_persisted_study_metadata(meta)
+        if isinstance(self.report_bundle, dict):
+            self.report_bundle["study_metadata"] = dict(saved_meta)
+        if self.json_path:
+            try:
+                save_report_bundle_json(self.report_bundle, self.json_path)
+            except Exception:
+                pass
+        return saved_meta
+
     def _export_pdf(self):
         sel_items, sel_vars, sel_fields = self._selected_filters()
         if not sel_items:
             QMessageBox.warning(self, "GEMAP SR1", "Marque ao menos um item/variável para exportar o PDF.")
             return
+        self._sync_responsible_to_bundle()
         scope_pref = "Relatorio_Serie_Temporal" if self.mode_code == 2 else "Relatorio_Talhoes"
         stem = build_clean_report_stem(
             scope_pref,
@@ -376,6 +428,10 @@ class RelatorioTalhoesDialog(QDialog):
             return
 
         self.report_bundle["study_metadata"] = dict(meta_dlg.metadata)
+        if hasattr(self, "txt_responsavel"):
+            self.txt_responsavel.setText(str(meta_dlg.metadata.get("responsavel", "") or "").strip())
+        if hasattr(self, "txt_instituicao"):
+            self.txt_instituicao.setText(str(meta_dlg.metadata.get("instituicao", "") or "").strip())
         if self.json_path:
             try:
                 save_report_bundle_json(self.report_bundle, self.json_path)
@@ -403,6 +459,7 @@ class RelatorioTalhoesDialog(QDialog):
         if not sel_items:
             QMessageBox.warning(self, "GEMAP SR1", "Marque ao menos um item antes de abrir o Compositor.")
             return
+        self._sync_responsible_to_bundle()
         try:
             open_bundle_in_qgis_composer(
                 self.report_bundle,

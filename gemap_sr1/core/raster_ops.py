@@ -305,6 +305,16 @@ def apply_raster_qml_style(rlayer, vmin, vmax, invert=False, trigger_repaint=Tru
     rmp.setSourceColorRamp(
         QgsGradientColorRamp(QColor(palette_hex[0]), QColor(palette_hex[4]), False, grad_stops)
     )
+    try:
+        rmp.setLabelPrecision(3)
+        leg_cfg = rmp.legendSettings()
+        if leg_cfg is not None and leg_cfg.numericFormat() is not None:
+            nf = leg_cfg.numericFormat().clone()
+            nf.setNumberDecimalPlaces(3)
+            leg_cfg.setNumericFormat(nf)
+            rmp.setLegendSettings(leg_cfg)
+    except Exception:
+        pass
     sh.setRasterShaderFunction(rmp)
 
     rnd = QgsSingleBandPseudoColorRenderer(rlayer.dataProvider(), 1, sh)
@@ -957,21 +967,92 @@ def _fmt_pt_pct(val):
     return f"{float(val):5.1f}%".replace(".", ",")
 
 
-def _compile_plot_label(metrics_summary_list, soil_pct=None):
-    """Compila o texto multilinhas do rótulo por parcela com vírgula decimal."""
-    blocks = []
-    for idx_name, p_alto, p_med, p_bxo in metrics_summary_list:
-        hdr = f"[{idx_name}]"
-        lines = [
-            hdr,
-            f"Alto:  {_fmt_pt_pct(p_alto)}",
-            f"Medio: {_fmt_pt_pct(p_med)}",
-            f"Baixo: {_fmt_pt_pct(p_bxo)}",
-        ]
-        if soil_pct is not None:
-            lines.append(f"Solo:  {_fmt_pt_pct(soil_pct)}")
-        blocks.append("\n".join(lines))
-    return "\n\n".join(blocks)
+def _fmt_pt_mean(val):
+    fv = float(val)
+    if abs(fv) >= 10.0:
+        return f"{fv:.1f}".replace(".", ",")
+    return f"{fv:.3f}".replace(".", ",")
+
+
+def _clean_attr_str(qf, col_name):
+    try:
+        val = qf[col_name]
+    except Exception:
+        return ""
+    if val is None:
+        return ""
+    s = str(val).strip()
+    return "" if (not s or s.upper() == "NULL") else s
+
+
+def _extract_unit_ident_label(qf, fnames):
+    """Extrai identificação curta da parcela (Tratamento • Bloco / Fatores) ou do talhão."""
+    fset = set(fnames or [])
+    if "Talhao" in fset and "Tratamento" not in fset:
+        for cand in ("Talhao", "TALHAO", "Codigo", "Plot_ID"):
+            if cand in fset:
+                v = _clean_attr_str(qf, cand)
+                if v:
+                    return v
+        return ""
+
+    t_part = ""
+    if "Fator_A" in fset and "Fator_B" in fset:
+        fa = _clean_attr_str(qf, "Fator_A")
+        fb = _clean_attr_str(qf, "Fator_B")
+        if fa and fb:
+            t_part = f"{fa}×{fb}"
+    if not t_part:
+        if "Tratamento" in fset:
+            tv = _clean_attr_str(qf, "Tratamento")
+            if tv:
+                t_part = f"T{tv}" if tv.isdigit() else tv
+        elif "Trat_Cod" in fset:
+            t_part = _clean_attr_str(qf, "Trat_Cod")
+        elif "Codigo" in fset:
+            t_part = _clean_attr_str(qf, "Codigo")
+        elif "Plot_ID" in fset:
+            pv = _clean_attr_str(qf, "Plot_ID")
+            if pv:
+                t_part = f"P{pv}"
+
+    b_part = ""
+    if "Bloco" in fset:
+        bv = _clean_attr_str(qf, "Bloco")
+        if bv:
+            b_part = f"B{bv}" if bv.isdigit() else bv
+
+    parts = [p for p in (t_part, b_part) if p]
+    return " • ".join(parts)
+
+
+def _compile_plot_label(metrics_summary_list, soil_pct=None, unit_id=""):
+    """Compila rótulo compacto com identificação (Tratamento/Bloco ou Talhão), média e classes A/M/B."""
+    items = []
+    for entry in (metrics_summary_list or []):
+        if len(entry) >= 5:
+            idx_name, v_med, p_alto, p_med, p_bxo = entry[:5]
+        else:
+            idx_name, p_alto, p_med, p_bxo = entry[:4]
+            v_med = None
+        items.append((str(idx_name), v_med, float(p_alto), float(p_med), float(p_bxo)))
+
+    if not items:
+        return str(unit_id or "").strip()
+
+    uid = str(unit_id or "").strip()
+    if len(items) == 1:
+        idx_name, v_med, p_alto, p_med, p_bxo = items[0]
+        med_str = f" ({_fmt_pt_mean(v_med)})" if (v_med is not None and math.isfinite(float(v_med))) else ""
+        hdr = f"{uid}{med_str}" if uid else f"{idx_name}{med_str}"
+        cls_line = f"A:{round(p_alto):.0f}% M:{round(p_med):.0f}% B:{round(p_bxo):.0f}%"
+        return f"{hdr}\n{cls_line}"
+
+    lines = [uid] if uid else []
+    for idx_name, v_med, p_alto, p_med, p_bxo in items:
+        med_str = f" ({_fmt_pt_mean(v_med)})" if (v_med is not None and math.isfinite(float(v_med))) else ""
+        lines.append(f"{idx_name}{med_str} A:{round(p_alto):.0f}% M:{round(p_med):.0f}% B:{round(p_bxo):.0f}%")
+    return "\n".join(lines)
 
 
 def rasterize_plots_grid(shape_layer, ref_ds, all_touched=False):
@@ -1096,6 +1177,7 @@ def export_plot_stats(
         for m in metrics
     }
     weed_tracker = {"cont": [], "area": [], "pct": []}
+    in_fnames = shape_layer.fields().names()
 
     for bid, qf in flist:
         slc = None
@@ -1184,18 +1266,21 @@ def export_plot_stats(
             else:
                 pr = [0.0, 0.0, 0.0]
             at.extend(st + pr)
-            lbl_entries.append((str(m).upper(), pr[2], pr[1], pr[0]))
+            lbl_entries.append((str(m).upper(), (st[0] if st else None), pr[2], pr[1], pr[0]))
 
         cx, cy = plot_centers.get(bid, (None, None))
+        unit_id = _extract_unit_ident_label(qf, in_fnames)
         if lbl_entries:
             rot_txt = _compile_plot_label(
                 lbl_entries,
                 soil_pct=(soil_pct_val if has_soil_col else None),
+                unit_id=unit_id,
             )
         elif w_cnt_lbl is not None:
-            rot_txt = f"[DANINHAS]\nFocos: {w_cnt_lbl}\nCobert: {_fmt_pt_pct(w_pct_lbl)}"
+            pref = f"{unit_id}\n" if unit_id else ""
+            rot_txt = f"{pref}Focos:{w_cnt_lbl} Cob:{_fmt_pt_pct(w_pct_lbl).strip()}"
         else:
-            rot_txt = ""
+            rot_txt = unit_id
 
         if is_shp and len(rot_txt) > 254:
             rot_txt = rot_txt[:254]

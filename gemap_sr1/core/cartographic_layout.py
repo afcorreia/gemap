@@ -29,7 +29,11 @@ from qgis.core import (
     QgsLayoutItemTextTable,
     QgsLayoutPoint,
     QgsLayoutSize,
+    QgsLayoutTable,
     QgsLayoutTableColumn,
+    QgsLayoutTableStyle,
+    QgsLegendStyle,
+    QgsMapLayerLegendUtils,
     QgsPrintLayout,
     QgsProject,
     QgsRectangle,
@@ -38,7 +42,9 @@ from qgis.core import (
 )
 
 from .qt_compat import _resolve_enum_chain
+from .vector_ops import configure_plot_layer_labeling
 from .version import INSTITUTION_SHORT, PLUGIN_TITLE, ZENODO_DOI
+from .workflow_specs import resolve_index_technical_info
 
 
 _MM = _resolve_enum_chain(
@@ -172,6 +178,146 @@ def _add_rect(layout, x, y, w, h, page_idx, fill_hex="#FFFFFF", stroke_hex="#CFD
     return shp
 
 
+def _make_text_format(size_pt, bold=False, color="#263238", family="DejaVu Sans"):
+    """Cria QgsTextFormat padronizado em pontos (pt) na família tipográfica da prancha."""
+    tf = QgsTextFormat()
+    fnt = QFont(family)
+    fnt.setBold(bool(bold))
+    fnt.setPointSizeF(float(size_pt))
+    tf.setFont(fnt)
+    pts_unit = _resolve_enum_chain(
+        (QgsUnitTypes, "RenderUnit.Points"),
+        (QgsUnitTypes, "RenderPoints"),
+    )
+    if pts_unit is not None:
+        try:
+            tf.setSizeUnit(pts_unit)
+        except Exception:
+            pass
+    tf.setSize(float(size_pt))
+    tf.setColor(QColor(color))
+    return tf
+
+
+def _apply_standard_legend_typography(leg):
+    """Padroniza todas as fontes da legenda no mesmo padrão DejaVu Sans da Prancha Cartográfica."""
+    specs = [
+        ("Title", 8.2, True, "#373A68"),
+        ("Group", 7.4, True, "#263238"),
+        ("Subgroup", 7.4, True, "#263238"),
+        ("SymbolLabel", 7.2, False, "#263238"),
+    ]
+    for name, sz, is_bold, col in specs:
+        st_enum = _resolve_enum_chain(
+            (QgsLegendStyle, f"Style.{name}"),
+            (QgsLegendStyle, name),
+        )
+        if st_enum is None:
+            continue
+        tf = _make_text_format(sz, bold=is_bold, color=col)
+        try:
+            rs = leg.rstyle(st_enum)
+            if hasattr(rs, "setTextFormat"):
+                rs.setTextFormat(tf)
+            else:
+                leg.setStyleFont(st_enum, tf.font())
+                leg.setFontColor(QColor("#263238"))
+        except Exception:
+            try:
+                leg.setStyleFont(st_enum, tf.font())
+                leg.setFontColor(QColor("#263238"))
+            except Exception:
+                pass
+    try:
+        side_bot = _resolve_enum_chain((QgsLegendStyle, "Side.Bottom"), (QgsLegendStyle, "Bottom"))
+        side_top = _resolve_enum_chain((QgsLegendStyle, "Side.Top"), (QgsLegendStyle, "Top"))
+        st_title = _resolve_enum_chain((QgsLegendStyle, "Style.Title"), (QgsLegendStyle, "Title"))
+        st_sub = _resolve_enum_chain((QgsLegendStyle, "Style.Subgroup"), (QgsLegendStyle, "Subgroup"))
+        if st_title is not None and side_bot is not None:
+            leg.rstyle(st_title).setMargin(side_bot, 1.5)
+        if st_sub is not None and side_top is not None:
+            leg.rstyle(st_sub).setMargin(side_top, 1.2)
+    except Exception:
+        pass
+    try:
+        leg.setSymbolWidth(5.0)
+        leg.setSymbolHeight(3.2)
+        leg.setBoxSpace(1.5)
+        leg.setBackgroundEnabled(False)
+    except Exception:
+        pass
+
+
+def _clean_and_configure_legend_layers(leg, vl, rl, scope, tech_info):
+    """Popula a legenda manual com nomes limpos, rampa de 3 decimais e sem subitem 'Banda 1 (Gray)'."""
+    root = leg.model().rootGroup()
+    root.clear()
+
+    if vl is not None and hasattr(vl, "isValid") and vl.isValid():
+        nv = root.addLayer(vl)
+        try:
+            rnd_nm = type(vl.renderer()).__name__ if vl.renderer() is not None else ""
+            if "TALH" in str(scope or "").upper():
+                vec_title = "Limites dos Talhões"
+            elif "Categorized" in rnd_nm:
+                vec_title = "Tratamentos (Parcelas)"
+            else:
+                vec_title = "Parcelas Experimentais"
+            nv.setCustomProperty("legend/title-label", vec_title)
+            if hasattr(nv, "setName"):
+                nv.setName(vec_title)
+            if "Categorized" not in rnd_nm:
+                QgsMapLayerLegendUtils.setLegendNodeUserLabel(nv, 0, vec_title)
+                leg.model().refreshLayerLegend(nv)
+        except Exception:
+            pass
+
+    if rl is not None and hasattr(rl, "isValid") and rl.isValid():
+        # Garante precisão de 3 casas decimais na rampa de cores mesmo em rasters pré-carregados
+        try:
+            rnd = rl.renderer()
+            if rnd is not None and hasattr(rnd, "shader") and rnd.shader() is not None:
+                sf = rnd.shader().rasterShaderFunction()
+                if sf is not None:
+                    if hasattr(sf, "setLabelPrecision"):
+                        sf.setLabelPrecision(3)
+                    if hasattr(sf, "legendSettings") and hasattr(sf, "setLegendSettings"):
+                        lcfg = sf.legendSettings()
+                        if lcfg is not None and lcfg.numericFormat() is not None:
+                            nf = lcfg.numericFormat().clone()
+                            if hasattr(nf, "setNumberDecimalPlaces"):
+                                nf.setNumberDecimalPlaces(3)
+                            lcfg.setNumericFormat(nf)
+                            sf.setLegendSettings(lcfg)
+        except Exception:
+            pass
+
+        nr = root.addLayer(rl)
+        try:
+            code = str((tech_info or {}).get("code") or "INDICE")
+            r_title = code if code in ("Temp °C", "Daninhas", "FCV%") else f"Índice {code}"
+            nr.setCustomProperty("legend/title-label", r_title)
+        except Exception:
+            pass
+        try:
+            nodes_r = leg.model().layerLegendNodes(nr)
+            if len(nodes_r) >= 2:
+                keep_idxs = []
+                for idx_n, nd in enumerate(nodes_r):
+                    lbl_low = str(nd.data(0) or "").strip().lower()
+                    is_band_hdr = (
+                        type(nd).__name__ == "QgsSimpleLegendNode"
+                        and ("band " in lbl_low or "banda " in lbl_low)
+                    )
+                    if not is_band_hdr:
+                        keep_idxs.append(idx_n)
+                if 0 < len(keep_idxs) < len(nodes_r):
+                    QgsMapLayerLegendUtils.setLegendNodeOrder(nr, keep_idxs)
+                    leg.model().refreshLayerLegend(nr)
+        except Exception:
+            pass
+
+
 def _resolve_layers(project, bundle, vector_layer=None, raster_layer=None):
     vl = vector_layer
     rl = raster_layer
@@ -204,8 +350,8 @@ def _build_page1_cartographic_plate(layout, project, bundle, vector_layer=None, 
     idx_nm = str((bundle or {}).get("index_name", "INDICE"))
     dt_tag = str((bundle or {}).get("date_tag", ""))
 
-    # Área do Mapa (Esquerda: 198 x 186 mm)
-    map_x, map_y, map_w, map_h = 10.0, 11.0, 198.0, 186.0
+    # Área do Mapa (Esquerda: 193.5 x 183.5 mm — corredores limpos à direita, na base e no topo para a grade)
+    map_x, map_y, map_w, map_h = 10.0, 11.5, 193.5, 183.5
     map_item = QgsLayoutItemMap(layout)
     map_item.setFrameEnabled(True)
     map_item.setFrameStrokeColor(QColor("#373A68"))
@@ -219,24 +365,131 @@ def _build_page1_cartographic_plate(layout, project, bundle, vector_layer=None, 
         map_item.setKeepLayerSet(True)
         map_item.setLayers(layers)
         primary = vl if vl is not None else rl
+        if primary.crs().isValid():
+            map_item.setCrs(primary.crs())
         ext = QgsRectangle(primary.extent())
         if not ext.isEmpty() and ext.width() > 0 and ext.height() > 0:
             ext.scale(1.12)
             map_item.zoomToExtent(ext)
-            # Grade de coordenadas
+            # Calibração adaptativa de rótulos das parcelas/talhões para exibir 100% sem sobreposição
+            if (
+                vl is not None
+                and vl.isValid()
+                and not vl.name().lower().startswith("focos_daninhas")
+                and 0 < vl.featureCount() <= 300
+            ):
+                try:
+                    proc_params = ((bundle or {}).get("provenance") or {}).get("processing_params") or {}
+                    lbl_ctx = {"scope": scope, "processing_params": proc_params}
+                    fnames_vl = set(vl.fields().names())
+                    req_fcol = str(proc_params.get("field_id_col") or "").strip()
+                    has_lbl_field = any(
+                        c in fnames_vl
+                        for c in ("Rotulo", "Tratamento", "Talhao", "TALHAO", "Fator_A", "Codigo", "Plot_ID")
+                    ) or (bool(req_fcol) and req_fcol in fnames_vl)
+                    should_label = vl.labelsEnabled() or (vl.labeling() is None and has_lbl_field)
+                    if should_label:
+                        configure_plot_layer_labeling(
+                            vl,
+                            metric_name=idx_nm,
+                            view_extent=map_item.extent(),
+                            target_w_mm=map_w,
+                            target_h_mm=map_h,
+                            preserve_existing_field=bool(vl.labelsEnabled() and vl.labeling() is not None),
+                            label_context=lbl_ctx,
+                        )
+                except Exception:
+                    pass
+            # Grade de coordenadas: apenas Inferior (horizontal) e Direita (vertical), sem decimais e fonte 6.5 pt
             try:
+                is_geo = bool(primary.crs().isValid() and primary.crs().isGeographic())
                 grid = QgsLayoutItemMapGrid("Grade_Coordenadas", map_item)
                 map_item.grids().addGrid(grid)
                 grid.setEnabled(True)
-                grid.setIntervalX(_nice_grid_interval(ext.width()))
-                grid.setIntervalY(_nice_grid_interval(ext.height()))
+                ix = _nice_grid_interval(ext.width())
+                iy = _nice_grid_interval(ext.height())
+                if not is_geo:
+                    ix = max(1.0, float(round(ix)))
+                    iy = max(1.0, float(round(iy)))
+                grid.setIntervalX(ix)
+                grid.setIntervalY(iy)
                 grid.setAnnotationEnabled(True)
-                grid.setAnnotationPrecision(2 if (primary.crs().isValid() and not primary.crs().isGeographic()) else 4)
-                fstyle = _resolve_enum_chain((QgsLayoutItemMapGrid, "FrameStyle.InteriorTicks"), (QgsLayoutItemMapGrid, "InteriorTicks"))
+                grid.setAnnotationPrecision(0)
+
+                fmt_target = (
+                    _resolve_enum_chain(
+                        (QgsLayoutItemMapGrid, "AnnotationFormat.DegreeMinuteSecond"),
+                        (QgsLayoutItemMapGrid, "DegreeMinuteSecond"),
+                    )
+                    if is_geo
+                    else _resolve_enum_chain(
+                        (QgsLayoutItemMapGrid, "AnnotationFormat.Decimal"),
+                        (QgsLayoutItemMapGrid, "Decimal"),
+                    )
+                )
+                if fmt_target is not None:
+                    grid.setAnnotationFormat(fmt_target)
+
+                side_top = _resolve_enum_chain((QgsLayoutItemMapGrid, "BorderSide.Top"), (QgsLayoutItemMapGrid, "Top"))
+                side_left = _resolve_enum_chain((QgsLayoutItemMapGrid, "BorderSide.Left"), (QgsLayoutItemMapGrid, "Left"))
+                side_bottom = _resolve_enum_chain((QgsLayoutItemMapGrid, "BorderSide.Bottom"), (QgsLayoutItemMapGrid, "Bottom"))
+                side_right = _resolve_enum_chain((QgsLayoutItemMapGrid, "BorderSide.Right"), (QgsLayoutItemMapGrid, "Right"))
+                disp_hide = _resolve_enum_chain((QgsLayoutItemMapGrid, "DisplayMode.HideAll"), (QgsLayoutItemMapGrid, "HideAll"))
+                disp_show = _resolve_enum_chain((QgsLayoutItemMapGrid, "DisplayMode.ShowAll"), (QgsLayoutItemMapGrid, "ShowAll"))
+                dir_horiz = _resolve_enum_chain((QgsLayoutItemMapGrid, "AnnotationDirection.Horizontal"), (QgsLayoutItemMapGrid, "Horizontal"))
+                dir_vert = _resolve_enum_chain((QgsLayoutItemMapGrid, "AnnotationDirection.Vertical"), (QgsLayoutItemMapGrid, "Vertical"))
+
+                if disp_hide is not None and side_top is not None:
+                    grid.setAnnotationDisplay(disp_hide, side_top)
+                if disp_hide is not None and side_left is not None:
+                    grid.setAnnotationDisplay(disp_hide, side_left)
+                if disp_show is not None and side_bottom is not None:
+                    grid.setAnnotationDisplay(disp_show, side_bottom)
+                if disp_show is not None and side_right is not None:
+                    grid.setAnnotationDisplay(disp_show, side_right)
+                if dir_horiz is not None and side_bottom is not None:
+                    grid.setAnnotationDirection(dir_horiz, side_bottom)
+                if dir_vert is not None and side_right is not None:
+                    grid.setAnnotationDirection(dir_vert, side_right)
+
+                fstyle = _resolve_enum_chain(
+                    (QgsLayoutItemMapGrid, "FrameStyle.ExteriorTicks"),
+                    (QgsLayoutItemMapGrid, "ExteriorTicks"),
+                )
                 if fstyle is not None:
                     grid.setFrameStyle(fstyle)
-                grid.setGridLineColor(QColor(55, 58, 104, 70))
-                grid.setGridLineWidth(0.18)
+                fs_top = _resolve_enum_chain((QgsLayoutItemMapGrid, "FrameSideFlag.Top"), (QgsLayoutItemMapGrid, "FrameTop"))
+                fs_left = _resolve_enum_chain((QgsLayoutItemMapGrid, "FrameSideFlag.Left"), (QgsLayoutItemMapGrid, "FrameLeft"))
+                fs_bottom = _resolve_enum_chain((QgsLayoutItemMapGrid, "FrameSideFlag.Bottom"), (QgsLayoutItemMapGrid, "FrameBottom"))
+                fs_right = _resolve_enum_chain((QgsLayoutItemMapGrid, "FrameSideFlag.Right"), (QgsLayoutItemMapGrid, "FrameRight"))
+                if hasattr(grid, "setFrameSideFlag"):
+                    if fs_top is not None:
+                        grid.setFrameSideFlag(fs_top, False)
+                    if fs_left is not None:
+                        grid.setFrameSideFlag(fs_left, False)
+                    if fs_bottom is not None:
+                        grid.setFrameSideFlag(fs_bottom, True)
+                    if fs_right is not None:
+                        grid.setFrameSideFlag(fs_right, True)
+                grid.setFrameWidth(1.3)
+                grid.setFramePenSize(0.25)
+                grid.setFramePenColor(QColor("#373A68"))
+                grid.setAnnotationFrameDistance(1.1)
+
+                gf = QFont("DejaVu Sans", 6)
+                gf.setPointSizeF(6.5)
+                if hasattr(grid, "setAnnotationTextFormat"):
+                    gtf = QgsTextFormat()
+                    gtf.setFont(gf)
+                    gtf.setSize(6.5)
+                    gtf.setColor(QColor("#263238"))
+                    grid.setAnnotationTextFormat(gtf)
+                else:
+                    grid.setAnnotationFont(gf)
+                    grid.setAnnotationFontColor(QColor("#263238"))
+
+                grid.setGridLineColor(QColor(55, 58, 104, 65))
+                grid.setGridLineWidth(0.16)
             except Exception:
                 pass
     else:
@@ -269,85 +522,104 @@ def _build_page1_cartographic_plate(layout, project, bundle, vector_layer=None, 
             sb.setNumberOfSegmentsLeft(0)
             sb.setBackgroundEnabled(True)
             sb.setBackgroundColor(QColor(255, 255, 255, 220))
+            sb_tf = _make_text_format(7.0, bold=False, color="#263238")
+            if hasattr(sb, "setTextFormat"):
+                sb.setTextFormat(sb_tf)
+            else:
+                sb.setFont(sb_tf.font())
             sb.applyDefaultSize()
             layout.addLayoutItem(sb)
             sb.attemptMove(_mm_pt(map_x + 4.0, map_y + map_h - 14.0), page=0)
         except Exception:
             pass
 
-    # Painel Lateral Direito (Carimbo Institucional + Legenda + Metadados: X=212..287 mm)
+    # Painel Lateral Direito (Carimbo Institucional + Descrição + Legenda/Ficha Técnica + DOI: X=212..287 mm)
     px, pw = 212.0, 75.0
-    _add_rect(layout, px, 11.0, pw, 26.0, 0, fill_hex="#373A68", stroke_hex="#B0284B", stroke_w="0.6")
+    _add_rect(layout, px, 11.0, pw, 24.5, 0, fill_hex="#373A68", stroke_hex="#B0284B", stroke_w="0.6")
 
     icon_p = _find_plugin_icon(plugin_dir)
     if icon_p:
         pic_logo = QgsLayoutItemPicture(layout)
         pic_logo.setPicturePath(icon_p)
         layout.addLayoutItem(pic_logo)
-        pic_logo.attemptMove(_mm_pt(px + 2.5, 13.5), page=0)
-        pic_logo.attemptResize(_mm_sz(18.0, 18.0))
-        tx_off = 22.0
+        pic_logo.attemptMove(_mm_pt(px + 2.5, 13.0), page=0)
+        pic_logo.attemptResize(_mm_sz(17.5, 17.5))
+        tx_off = 21.5
     else:
         tx_off = 3.0
 
-    _add_label(layout, PLUGIN_TITLE, px + tx_off, 13.0, pw - tx_off - 2.0, 7.5, 0, size_pt=10.5, bold=True, color="#FFFFFF")
-    _add_label(layout, INSTITUTION_SHORT, px + tx_off, 20.5, pw - tx_off - 2.0, 6.0, 0, size_pt=7.5, bold=False, color="#DCE1F9")
-    _add_label(layout, f"PRANCHA • {scope} • {idx_nm}", px + tx_off, 27.5, pw - tx_off - 2.0, 7.5, 0, size_pt=7.2, bold=True, color="#FFF59D")
+    _add_label(layout, PLUGIN_TITLE, px + tx_off, 12.6, pw - tx_off - 2.0, 7.0, 0, size_pt=10.2, bold=True, color="#FFFFFF")
+    _add_label(layout, INSTITUTION_SHORT, px + tx_off, 19.6, pw - tx_off - 2.0, 5.5, 0, size_pt=7.4, bold=False, color="#DCE1F9")
+    _add_label(layout, f"PRANCHA • {scope} • {idx_nm}", px + tx_off, 26.2, pw - tx_off - 2.0, 7.5, 0, size_pt=7.1, bold=True, color="#FFF59D")
 
-    # Bloco de Metadados do Estudo
-    _add_rect(layout, px, 40.0, pw, 72.0, 0, fill_hex="#F8FAFC", stroke_hex="#CFD8DC", stroke_w="0.3")
-    _add_label(layout, "IDENTIFICAÇÃO DO ESTUDO", px + 2.0, 41.5, pw - 4.0, 6.0, 0, size_pt=8.2, bold=True, color="#373A68")
+    # Bloco de Metadados / Descrição do Estudo (Responsável Técnico e Instituição separados)
+    _add_rect(layout, px, 37.5, pw, 66.5, 0, fill_hex="#F8FAFC", stroke_hex="#CFD8DC", stroke_w="0.3")
+    _add_label(layout, "DESCRIÇÃO DO ESTUDO", px + 2.0, 38.8, pw - 4.0, 5.5, 0, size_pt=8.2, bold=True, color="#373A68")
 
     crs_txt = (
         vl.crs().authid() if (vl is not None and vl.crs().isValid())
         else (rl.crs().authid() if (rl is not None and rl.crs().isValid()) else ((bundle or {}).get("spatial_context") or {}).get("crs_authid", "N/D"))
     )
+    resp_tecnico = str(meta.get("responsavel") or "").strip() or "Não informado"
+    inst_pesquisa = str(meta.get("instituicao") or "").strip() or INSTITUTION_SHORT
     meta_lines = [
+        f"Responsável Técnico: {resp_tecnico}",
+        f"Instituição de Pesquisa: {inst_pesquisa}",
         f"Projeto: {meta.get('projeto') or 'Não informado'}",
         f"Local: {meta.get('local') or '-'}",
         f"Terreno/Solo: {meta.get('terreno') or '-'}",
         f"Cultivo: {meta.get('cultivo') or '-'}",
-        f"Responsável: {meta.get('responsavel') or INSTITUTION_SHORT}",
-        f"Data / Referência: {dt_tag or '-'}",
-        f"SRC: {crs_txt}",
+        f"Data / Ref.: {dt_tag or '-'}  |  SRC: {crs_txt}",
     ]
     if meta.get("pesquisa"):
         obs = str(meta["pesquisa"]).strip()
-        meta_lines.append(f"Obs.: {obs[:110]}{'…' if len(obs) > 110 else ''}")
-    _add_label(layout, "\n".join(meta_lines), px + 2.0, 48.0, pw - 4.0, 62.0, 0, size_pt=7.2, bold=False, color="#263238")
+        meta_lines.append(f"Obs.: {obs[:95]}{'…' if len(obs) > 95 else ''}")
+    _add_label(layout, "\n".join(meta_lines), px + 2.0, 44.8, pw - 4.0, 58.0, 0, size_pt=6.8, bold=False, color="#263238")
 
-    # Bloco de Legenda (Manual)
-    _add_rect(layout, px, 115.0, pw, 62.0, 0, fill_hex="#FFFFFF", stroke_hex="#CFD8DC", stroke_w="0.3")
+    # Bloco de Legenda + Ficha Técnica do Índice (Fórmula + Base Lógica)
+    tech = resolve_index_technical_info(idx_nm, bundle=bundle, raster_layer=rl)
+    _add_rect(layout, px, 106.0, pw, 73.0, 0, fill_hex="#FFFFFF", stroke_hex="#CFD8DC", stroke_w="0.3")
     if layers:
         try:
             leg = QgsLayoutItemLegend(layout)
-            leg.setTitle("Legenda")
+            leg.setTitle("LEGENDA")
             leg.setLinkedMap(map_item)
             sync_manual = _resolve_enum_chain((Qgis, "LegendSyncMode.Manual"))
             if sync_manual is not None and hasattr(leg, "setSyncMode"):
                 leg.setSyncMode(sync_manual)
             else:
                 leg.setAutoUpdateModel(False)
-            root = leg.model().rootGroup()
-            root.clear()
-            for lyr in layers:
-                root.addLayer(lyr)
+            _clean_and_configure_legend_layers(leg, vl, rl, scope, tech)
+            _apply_standard_legend_typography(leg)
             layout.addLayoutItem(leg)
-            leg.attemptMove(_mm_pt(px + 2.0, 116.5), page=0)
-            leg.attemptResize(_mm_sz(pw - 4.0, 58.0))
+            leg.attemptMove(_mm_pt(px + 2.0, 107.2), page=0)
+            leg.attemptResize(_mm_sz(pw - 4.0, 38.5))
         except Exception:
-            _add_label(layout, "Legenda\n" + "\n".join(f"• {l.name()}" for l in layers), px + 2.5, 117.0, pw - 5.0, 55.0, 0, size_pt=7.5)
+            _add_label(layout, "LEGENDA\n" + "\n".join(f"• {l.name()}" for l in layers), px + 2.5, 107.5, pw - 5.0, 37.0, 0, size_pt=7.2)
     else:
-        _add_label(layout, "Legenda\n• Camadas vetoriais/rasters exibidas quando carregadas no projeto.", px + 2.5, 117.0, pw - 5.0, 55.0, 0, size_pt=7.3, color="#607D8B")
+        _add_label(layout, "LEGENDA\n• Camadas vetoriais/rasters exibidas quando carregadas no projeto.", px + 2.5, 107.5, pw - 5.0, 37.0, 0, size_pt=7.2, color="#607D8B")
+
+    # Subcartão explicativo do índice da prancha dentro do quadro de Legenda
+    _add_rect(layout, px + 1.8, 146.5, pw - 3.6, 31.0, 0, fill_hex="#F8FAFC", stroke_hex="#CFD8DC", stroke_w="0.25")
+    _add_label(
+        layout,
+        f"{tech['code']} — {tech['title']}",
+        px + 3.0, 147.2, pw - 6.0, 7.2, 0, size_pt=6.7, bold=True, color="#373A68",
+    )
+    _add_label(
+        layout,
+        f"Fórmula: {tech['formula']}\nBase lógica: {tech['rationale']} Ref.: {tech['reference']}.",
+        px + 3.0, 154.8, pw - 6.0, 22.2, 0, size_pt=6.1, bold=False, color="#263238",
+    )
 
     # Carimbo de Auditoria / DOI Zenodo
     sha_short = str(((bundle or {}).get("provenance") or {}).get("sha256", ""))[:12]
     gen_iso = str((bundle or {}).get("generated_at_iso", ""))[:19].replace("T", " ")
-    _add_rect(layout, px, 180.0, pw, 17.0, 0, fill_hex="#EEF2F7", stroke_hex="#373A68", stroke_w="0.35")
+    _add_rect(layout, px, 181.0, pw, 16.0, 0, fill_hex="#EEF2F7", stroke_hex="#373A68", stroke_w="0.35")
     _add_label(
         layout,
         f"DOI: {ZENODO_DOI}\nAuditoria SHA-256: {sha_short or 'N/D'}\nGerado em: {gen_iso}",
-        px + 2.0, 181.5, pw - 4.0, 14.5, 0, size_pt=6.7, bold=False, color="#373A68",
+        px + 2.0, 182.0, pw - 4.0, 14.0, 0, size_pt=6.6, bold=False, color="#373A68",
     )
 
 
@@ -419,8 +691,30 @@ class _PortraitPaginator:
             for row_vals in chunk:
                 tbl.addRow(row_vals)
 
+            hdr_bg_applied = False
             try:
-                tbl.setHeaderBackgroundColor(QColor("#373A68"))
+                hdr_group = _resolve_enum_chain(
+                    (QgsLayoutTable, "CellStyleGroup.HeaderRow"),
+                    (QgsLayoutTable, "HeaderRow"),
+                )
+                if hdr_group is not None and hasattr(tbl, "setCellStyle"):
+                    hdr_style = QgsLayoutTableStyle()
+                    hdr_style.enabled = True
+                    hdr_style.cellBackgroundColor = QColor("#373A68")
+                    tbl.setCellStyle(hdr_group, hdr_style)
+                    hdr_bg_applied = True
+            except Exception:
+                hdr_bg_applied = False
+            try:
+                even_group = _resolve_enum_chain(
+                    (QgsLayoutTable, "CellStyleGroup.EvenRows"),
+                    (QgsLayoutTable, "EvenRows"),
+                )
+                if even_group is not None and hasattr(tbl, "setCellStyle"):
+                    even_style = QgsLayoutTableStyle()
+                    even_style.enabled = True
+                    even_style.cellBackgroundColor = QColor("#F8FAFC")
+                    tbl.setCellStyle(even_group, even_style)
             except Exception:
                 pass
             try:
@@ -435,13 +729,14 @@ class _PortraitPaginator:
                 hf = QFont("DejaVu Sans", 7)
                 hf.setBold(True)
                 cf = QFont("DejaVu Sans", 7)
+                hdr_fg = QColor("#FFFFFF") if hdr_bg_applied else QColor("#373A68")
                 if hasattr(tbl, "setHeaderTextFormat"):
-                    htf = QgsTextFormat(); htf.setFont(hf); htf.setSize(7.2); htf.setColor(QColor("#FFFFFF"))
+                    htf = QgsTextFormat(); htf.setFont(hf); htf.setSize(7.2); htf.setColor(hdr_fg)
                     ctf = QgsTextFormat(); ctf.setFont(cf); ctf.setSize(7.0); ctf.setColor(QColor("#1F2937"))
                     tbl.setHeaderTextFormat(htf)
                     tbl.setContentTextFormat(ctf)
                 else:
-                    tbl.setHeaderFontColor(QColor("#FFFFFF"))
+                    tbl.setHeaderFontColor(hdr_fg)
                     tbl.setHeaderFont(hf)
                     tbl.setContentFont(cf)
             except Exception:
@@ -725,6 +1020,34 @@ def _append_field_or_timeseries_pages(pag, bundle, selected_vars=None, selected_
                         pag.add_chart_image(c_path, caption=f"Série Temporal e AACVV — {tv}")
 
 
+def _append_study_description_header(pag, bundle, vector_layer=None, raster_layer=None):
+    """Renderiza a descrição do estudo (Responsável Técnico, Instituição e Índice) no topo da Página 2."""
+    meta = (bundle or {}).get("study_metadata") or {}
+    scope = str((bundle or {}).get("scope", "EXPERIMENTAL")).upper()
+    idx_nm = str((bundle or {}).get("index_name", "INDICE"))
+    dt_tag = str((bundle or {}).get("date_tag", ""))
+    crs_txt = (
+        vector_layer.crs().authid() if (vector_layer is not None and hasattr(vector_layer, "crs") and vector_layer.crs().isValid())
+        else (raster_layer.crs().authid() if (raster_layer is not None and hasattr(raster_layer, "crs") and raster_layer.crs().isValid())
+              else ((bundle or {}).get("spatial_context") or {}).get("crs_authid", "N/D"))
+    )
+    resp_tecnico = str(meta.get("responsavel") or "").strip() or "Não informado"
+    inst_pesquisa = str(meta.get("instituicao") or "").strip() or INSTITUTION_SHORT
+    tech = resolve_index_technical_info(idx_nm, bundle=bundle, raster_layer=raster_layer)
+    lines = [
+        f"Responsável Técnico: {resp_tecnico}  |  Instituição de Pesquisa: {inst_pesquisa}",
+        f"Projeto: {meta.get('projeto') or 'Não informado'}  |  Local: {meta.get('local') or '-'}",
+        f"Cultivo: {meta.get('cultivo') or '-'}  |  Terreno / Solo: {meta.get('terreno') or '-'}",
+        f"Escopo / Data / SRC: {scope} • {dt_tag or '-'} • {crs_txt}",
+        f"Índice Analisado: {tech['code']} ({tech['title']}) — Fórmula: {tech['formula']}",
+    ]
+    if meta.get("pesquisa"):
+        lines.append(f"Observações: {str(meta['pesquisa']).strip()}")
+
+    pag.add_section_heading("Descrição do Estudo e Identificação Técnica", color="#373A68")
+    pag.add_paragraph("\n".join(lines), size_pt=7.9, bold=False, color="#263238")
+
+
 def _append_extraction_pages(pag, bundle):
     res = (bundle or {}).get("results") or {}
     qa = ((bundle or {}).get("provenance") or {}).get("qa_summary") or {}
@@ -794,6 +1117,7 @@ def build_cartographic_print_layout(
 
     banner = f"{PLUGIN_TITLE} — Laudo Técnico-Estatístico ({scope} | {idx_nm} | {dt_tag})"
     pag = _PortraitPaginator(layout, banner)
+    _append_study_description_header(pag, bundle, vector_layer=vector_layer, raster_layer=raster_layer)
 
     if scope == "EXPERIMENTAL":
         _append_experimental_pages(pag, bundle, selected_vars=selected_vars, include_charts=include_charts)

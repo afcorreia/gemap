@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Constantes globais de versão e identificação institucional do GEMAP SR1."""
 
-PLUGIN_VERSION = "0.30.0"
+PLUGIN_VERSION = "0.40.0"
 PLUGIN_NAME = "GEMAP SR1"
 PLUGIN_TITLE = f"{PLUGIN_NAME} v{PLUGIN_VERSION}"
 ZENODO_DOI = "10.5281/zenodo.24841165"
