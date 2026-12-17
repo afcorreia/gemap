@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+"""Painel Principal Encaixável (DockWidget) e Manual Operacional — GEMAP SR1 v0.50.0."""
 import datetime
 import os
 import processing
@@ -35,6 +36,7 @@ from ..core.qt_compat import (
 )
 from ..core.raster_ops import (
     ALL_INDICES_LIST,
+    format_date_ddmmaaaa,
     infer_metric_name_from_layer,
     resolve_agronomic_profile_defaults,
 )
@@ -107,9 +109,9 @@ class UserManualDialog(QDialog):
                 <th style="width:38%;">Principais saídas geradas</th>
               </tr>
               <tr>
-                <td><b>1. Camadas, Parcelas e Croqui (1A–1D)</b></td>
-                <td>Fonte de entrada (Ortofoto Multibanda, Bandas Separadas/Sentinel-2 <code>.SAFE/.zip</code> ou Índice Pronto), malhas (1A/1B/1C), <b>Editor 1D de Croqui/Talhões</b>, data <code>DD/MM/AA</code>, bordadura métrica e diagnóstico pré-voo.</td>
-                <td>Malha vetorial de parcelas ou talhões comerciais com <code>Area_ha</code>, matriz 2D editável e diagnóstico imediato de SRC, densidade de pixels, radiometria e nuvens (<code>SCL</code>).</td>
+                <td><b>1. Camadas, Talhões / Parcelas e Croqui (1A–1D)</b></td>
+                <td>Fonte de entrada (Ortofoto Multibanda, Bandas Separadas/Sentinel-2 <code>.SAFE/.zip</code> ou Índice Pronto), áreas/malhas (1A/1B/1C — <b>Modo Talhões como padrão</b>), <b>Editor 1D de Talhões/Croqui</b> com suporte a <b>Tratamentos Qualitativos ou Quantitativos (Doses + Unidade livre)</b>, data <code>DD/MM/AAAA</code>, bordadura métrica e diagnóstico pré-voo.</td>
+                <td>Camada vetorial de talhões comerciais ou parcelas experimentais (com <code>Area_ha</code>, <code>Trat_Tipo</code>, <code>Dose_Val</code>, <code>Dose_Unid</code> e <code>FatorA_*/FatorB_*</code>), tabela editável e diagnóstico imediato de SRC, densidade de pixels, radiometria e nuvens (<code>SCL</code>).</td>
               </tr>
               <tr style="background-color:#F8FAFC;">
                 <td><b>2. Sensor, Perfil e Classificação</b></td>
@@ -117,9 +119,9 @@ class UserManualDialog(QDialog):
                 <td>Subpastas <code>Rasters/</code> (GeoTIFF tiled + <code>.qml</code>), <code>Vetores/GEMAP_DDMMAA.gpkg</code> (multi-tabela único) e <code>Relatorios/*.json</code> (planilha <code>.xlsx</code> opcional).</td>
               </tr>
               <tr>
-                <td><b>3. Estatística e Relatórios</b></td>
-                <td>3A (DIC, DBC, DQL, Fatorial Duplo e Split-Plot + Tukey-Kramer), 3B (Talhões Dentro/Entre sem ANOVA) ou 3C (Séries Temporais Multi-Datas + AACVV).</td>
-                <td><b>JSON canônico</b> + <b>PDF Cartográfico Multipáginas 300 DPI</b> (prancha cartográfica + tabelas + gráficos, editável no Compositor do QGIS); <code>.xlsx</code> e <code>.R</code> opcionais.</td>
+                <td><b>3. Análise de Talhões, Séries e Experimentos</b></td>
+                <td><b>3A</b> (Talhões Dentro/Entre com subamostragem intra-talhão, tamanho de efeito, Zonas ML K-Means++ e Manchas Gi*), <b>3B</b> (Séries Temporais + mapa <code>Δ Índice</code> + Manchas Persistentes Espaço-Temporais) ou <b>3C</b> (Parcelas Experimentais: DIC, DBC, DQL, Fatorial Duplo e Split-Plot com <b>Tukey-Kramer para qualitativos</b> e <b>Regressão Polinomial 1º–3º grau + Dose Ótima para quantitativos</b>).</td>
+                <td><b>JSON canônico</b> + <b>PDF Cartográfico Multipáginas 300 DPI</b> (prancha cartográfica com Fonte do Raster e Qualidade QA + tabelas/curvas de regressão 300 DPI, editável no Compositor do QGIS); <code>.xlsx</code> e <code>.R</code> (<code>ExpDes.pt</code>) opcionais.</td>
               </tr>
             </table>
             """
@@ -138,6 +140,7 @@ class UserManualDialog(QDialog):
                 <br>• <i>Índice / Raster Já Processado (02D):</i> importe 1 ou mais rasters analíticos prontos (<code>NDVI</code>, <code>NDRE</code>, <code>CHM</code> etc.) para classificação em zonas e extração direta para a Etapa 3.</li>
               <li><b>Diagnóstico Pré-Voo:</b> verifica em milissegundos georreferenciamento/SRC, interseção <code>Raster ∩ Parcelas</code>, GSD (pixels/parcela após bordadura), bloqueia renders visuais RGB 8-bit usados por engano como índice pronto ou termal, e alerta saturação e cobertura de nuvens (<code>SCL</code>).</li>
               <li><b>Agrupamento Automático (Opção B):</b> organiza os arquivos em <code>Rasters/</code>, <code>Vetores/GEMAP_DDMMAA.gpkg</code> e <code>Relatorios/</code>, inserindo um novo grupo exclusivo no topo da Árvore de Camadas sem conflito com camadas anteriores.</li>
+              <li><b>Tratamentos Qualitativos e Quantitativos (Doses + Unidades em 1A–1D):</b> ao criar ou editar parcelas experimentais, escolha entre tratamentos qualitativos (<code>T1, T2...</code>) ou quantitativos informando as doses (ex.: <code>0; 50; 100; 150; 200</code>) e a unidade (<code>kg/ha</code>, <code>L/ha</code>, <code>t/ha</code>, <code>g/L</code>, <code>DAS</code> ou texto livre). No <b>Editor 1D</b>, Fator A e Fator B podem ser configurados independentemente como qualitativos ou quantitativos, gravando <code>Trat_Tipo</code>, <code>Dose_Val</code>, <code>Dose_Unid</code> (e <code>FatorA_*</code>/<code>FatorB_*</code>) na tabela de atributos.</li>
               <li><b>Recuo de bordadura (m):</b> aplicado automaticamente em projeção métrica UTM mesmo quando o raster estiver em coordenadas geográficas (graus).</li>
             </ul>
             """
@@ -154,7 +157,7 @@ class UserManualDialog(QDialog):
               <li><b>Perfis Agronômicos Ativos (1 a 6):</b> pré-selecionam automaticamente os índices recomendados para cada cultura e estádio (ex.: <code>EXGR + GLI</code> ou <code>OSAVI + GNDVI</code> em Soja inicial V2–V5; <code>NDRE + CIRE + GNDVI + OSAVI</code> em Milho V4–VT; <code>OSAVI + SAVI + NDVI</code> ou <code>EXGR + GLI + EXG</code> com Sieve fino para Mandioca).</li>
               <li><b>Índices Já Processados (02D):</b> classifica qualquer raster analítico contínuo (banda única) em 3 zonas e grava no padrão exato da Etapa 3.</li>
               <li><b>Plantas Daninhas (7):</b> gera <code>Focos_Daninhas_DDMMAA</code> e resume <code>Dan_Cont</code>, <code>Dan_Area_m2</code> e <code>Dan_Pct</code> em <code>Daninhas_DDMMAA</code> dentro do GeoPackage consolidado.</li>
-              <li><b>Termal DJI / CWSI (8):</b> auto-detecta unidade térmica (Centikelvin vs °C), converte para Celsius e calcula <code>CWSI</code> com rampa térmica invertida.</li>
+              <li><b>Termal DJI / CWSI (8):</b> auto-detecta unidade térmica (Centikelvin vs °C), converte para Celsius (<code>TempC_DDMMAA</code>) e calcula <code>CWSI_DDMMAA</code> com rampa térmica invertida.</li>
               <li><b>Definir Limiares (Histograma):</b> suporta ortofotos multibanda, pastas/ZIP de bandas separadas (via VRT decimado) e rasters de índices prontos.</li>
             </ul>
             """
@@ -165,12 +168,12 @@ class UserManualDialog(QDialog):
         tab_step3.setOpenExternalLinks(True)
         tab_step3.setHtml(
             """
-            <h2 style="color:#00695C;">Etapa 3 — Estatística Experimental, Talhões e Séries Temporais</h2>
+            <h2 style="color:#00695C;">Etapa 3 — Análise de Talhões, Séries Temporais e Estatística Experimental</h2>
             <ul>
-              <li><b>3A. Parcelas Experimentais:</b> ANOVA nativa em Python para <b>DIC</b>, <b>DBC</b> (balanceado e MQO Tipo II), <b>Quadrado Latino (DQL)</b>, <b>Fatorial Duplo (A × B em DIC/DBC)</b> com desdobramento automático de interação e <b>Parcelas Subdivididas (Split-Plot em DIC/DBC)</b> com Erro A, Erro B e aproximação de Satterthwaite (1946); pressupostos completos (Shapiro-Wilk, Bartlett e Levene) e Tukey-Kramer (5% ou 1%).</li>
-              <li><b>3B. Análise de Talhões (Sem ANOVA):</b> avaliação individual dentro de cada talhão por ID (média, mediana, percentis, IQR, IUD%, zonas e gradiente X/Y) ou comparação entre talhões (Teste <i>t</i> de Welch / Mann-Whitney U guiados por Shapiro-Wilk e Kruskal-Wallis com ajuste de Holm e letras).</li>
-              <li><b>3C. Séries Temporais (Multi-Datas):</b> lê automaticamente tanto arquivos <code>&lt;INDICE&gt;_DDMMAA.gpkg</code> antigos quanto o GeoPackage multi-tabela consolidado <code>Vetores/GEMAP_DDMMAA.gpkg</code>, acompanhando 1 talhão, vários talhões ou parcelas experimentais em 2+ datas (testes pareados <i>t</i>/Wilcoxon, Friedman, taxa diária e <b>AACVV</b>).</li>
-              <li><b>Produto Único de Relatório:</b> toda execução gera o manifesto <code>.json</code> (Schema 1.0 auditável) e permite exportar <b>PDF Cartográfico Multipáginas (300 DPI)</b> via <code>QgsPrintLayout</code> nativo ou abrir diretamente no <b>Compositor de Impressão do QGIS</b>. Planilhas <code>.xlsx</code> estilizadas e scripts <code>.R</code> (<i>ExpDes.pt</i>) ficam disponíveis sob demanda como exportações opcionais.</li>
+              <li><b>3A. Análise de Talhões (Padrão — Sem ANOVA):</b> avaliação individual dentro de cada talhão (média, mediana, percentis P10–P90, IQR, IUD%, zonas, gradiente X/Y e Moran's I) ou comparação aprofundada entre talhões com <b>subamostragem espacial intra-talhão</b> (habilitando Kruskal-Wallis/Mann-Whitney/Welch, boxplots reais, tamanho de efeito Cliff's δ / ε², composição de zonas χ² e quadrante Vigor × Uniformidade mesmo com 1 polígono por talhão), além de <b>Zonas de Manejo por ML (K-Means++ com escolha automática de k via Silhouette)</b> e <b>Detecção de Manchas Espaciais (Getis-Ord Gi*)</b>.</li>
+              <li><b>3B. Séries Temporais (Multi-Datas — Talhões e Experimentos):</b> seleção direta por <b>Índice</b> e pelas <b>camadas geradas pelo complemento</b> no QGIS (com datas editáveis em <code>DD/MM/AAAA</code> e pareamento automático de rasters). Abre em <b>Modo Talhões por padrão</b>, aplicando <b>malha espacial pareada intra-talhão</b> (Teste <i>t</i> pareado, Wilcoxon, Friedman + Holm e correlação espacial <i>r</i> mesmo para 1 único talhão, com fallback Qui-Quadrado de transição de zonas), <b>gráfico duplo 300 DPI</b>, <b>mapa raster de Diferença Temporal (Δ Índice)</b> e <b>mapeamento de Manchas Persistentes e Padrões Espaço-Temporais</b> (Mancha Crônica, Degradação, Instabilidade, Recuperação e Alto Persistente em GeoTIFF + Polígonos, com agrupamento de trajetórias em 3+ datas). Mantém opcionalmente o <b>Modo Experimental Multi-Datas</b> (curvas por tratamento + ANOVA da AACVV).</li>
+              <li><b>3C. Parcelas Experimentais (Qualitativo + Regressão Polinomial):</b> ANOVA nativa em Python para <b>DIC</b>, <b>DBC</b> (balanceado e MQO Tipo II), <b>Quadrado Latino (DQL)</b>, <b>Fatorial Duplo (A × B em DIC/DBC)</b> com desdobramento automático de interação e <b>Parcelas Subdivididas (Split-Plot em DIC/DBC)</b> com Erro A, Erro B e aproximação de Satterthwaite (1946); pressupostos completos (Shapiro-Wilk, Bartlett e Levene), <b>Tukey-Kramer (5% ou 1%)</b> para fatores qualitativos e <b>Regressão Polinomial (1º, 2º e 3º graus)</b> acoplada ao QM Erro da ANOVA para fatores quantitativos (com partição sequencial da SQ, Desvio da Regressão / Lack of Fit, R², R² ajustado, RMSE, estimativa de Dose Ótima <code>x*</code> com alerta de extrapolação, curvas 300 DPI e script <code>.R</code> opcional do <code>ExpDes.pt</code> com <code>quali=FALSE</code>).</li>
+              <li><b>Produto Único de Relatório:</b> toda execução gera o manifesto <code>.json</code> (Schema 1.0 auditável) e permite exportar <b>PDF Cartográfico Multipáginas (300 DPI)</b> via <code>QgsPrintLayout</code> nativo ou abrir diretamente no <b>Compositor de Impressão do QGIS</b>, com formatação numérica pt-BR (vírgula decimal) exclusiva nos relatórios PDF/gráficos, guia de leitura dos rótulos na prancha e alertas visuais automáticos de pressupostos estatísticos (<code>⚠ Atenção</code>). Arquivos técnicos (<code>.json</code>, <code>.gpkg</code>, e os opcionais <code>.csv</code>, <code>.xlsx</code> e <code>.R</code>) mantêm ponto decimal para total interoperabilidade.</li>
             </ul>
             """
         )
@@ -285,7 +288,7 @@ class GemapSR1DockWidget(QDockWidget):
         lay.addWidget(hdr)
 
         # ETAPA 1
-        grp1 = QGroupBox("1. Camadas, Parcelas e Bordadura")
+        grp1 = QGroupBox("1. Camadas, Talhões / Parcelas e Bordadura")
         grp1.setStyleSheet(step_box_stylesheet("#373A68", self._dark))
         g1_lay = QVBoxLayout(grp1)
         g1_lay.setSpacing(6)
@@ -358,24 +361,24 @@ class GemapSR1DockWidget(QDockWidget):
 
         g1_lay.addWidget(self.stk_source)
 
-        g1_lay.addWidget(QLabel("Camada de Parcelas (opcional):"))
+        g1_lay.addWidget(QLabel("Camada de Talhões / Parcelas (opcional):"))
         self.cmb_shape = QgsMapLayerComboBox()
         self.cmb_shape.setFilters(LAYER_FILTER_POLYGON)
         self.cmb_shape.setAllowEmptyLayer(True)
         g1_lay.addWidget(self.cmb_shape)
 
         row_date = QHBoxLayout()
-        row_date.addWidget(QLabel("Data da imagem (DD/MM/AA):"))
+        row_date.addWidget(QLabel("Data da imagem (DD/MM/AAAA):"))
         self.txt_img_date = QLineEdit()
-        today_ddmmyy = datetime.date.today().strftime("%d/%m/%y")
-        self.txt_img_date.setInputMask("00/00/00;_")
-        self.txt_img_date.setPlaceholderText(today_ddmmyy)
+        today_ddmmyyyy = datetime.date.today().strftime("%d/%m/%Y")
+        self.txt_img_date.setInputMask("00/00/0000;_")
+        self.txt_img_date.setPlaceholderText(today_ddmmyyyy)
         if ALIGN_CENTER is not None:
             self.txt_img_date.setAlignment(ALIGN_CENTER)
-        self.txt_img_date.setFixedWidth(92)
+        self.txt_img_date.setFixedWidth(104)
         self.txt_img_date.setToolTip(
-            f"Informe a data da imagem no formato DD/MM/AA (ex.: {today_ddmmyy}). "
-            "Nos arquivos de saída ela será gravada como DDMMAA. Se vazia, usa a data atual."
+            f"Informe a data da imagem no formato DD/MM/AAAA (ex.: {today_ddmmyyyy}). "
+            "Nos arquivos de saída ela será gravada como DDMMAA e exibida como DD/MM/AAAA nos relatórios. Se vazia, usa a data atual."
         )
         row_date.addStretch()
         row_date.addWidget(self.txt_img_date)
@@ -409,7 +412,7 @@ class GemapSR1DockWidget(QDockWidget):
         btn_1b.clicked.connect(lambda: self.open_alg("gemap_sr1:fieldshape_dims"))
 
         btn_1c = QPushButton("1C: Polígono")
-        btn_1c.setToolTip("Importar ou subdividir camada poligonal")
+        btn_1c.setToolTip("Importar talhões comerciais (padrão) ou subdividir camada poligonal em grade")
         btn_1c.clicked.connect(lambda: self.open_alg("gemap_sr1:fieldshape_poly"))
 
         row_grid.addWidget(btn_1a)
@@ -417,10 +420,10 @@ class GemapSR1DockWidget(QDockWidget):
         row_grid.addWidget(btn_1c)
         g1_lay.addLayout(row_grid)
 
-        btn_1d = QPushButton("1D: Croqui / Talhões (Renomear e Editar Tabela)")
+        btn_1d = QPushButton("1D: Talhões / Croqui (Renomear e Editar Tabela)")
         btn_1d.setToolTip(
-            "Abrir Editor Interativo 1D para renomear tratamentos, definir Fator A/B, "
-            "sortear DQL/DBC/Split-Plot, colar croqui do Excel ou cadastrar Talhões Comerciais"
+            "Abrir Editor Interativo 1D para cadastrar Talhões Comerciais (padrão), renomear tratamentos, "
+            "definir Doses Quantitativas + Unidade (unifatorial ou Fator A/B), sortear DQL/DBC/Split-Plot e colar croqui do Excel"
         )
         btn_1d.setStyleSheet(action_btn_stylesheet("#373A68"))
         btn_1d.clicked.connect(self._open_plot_layout_editor)
@@ -489,49 +492,58 @@ class GemapSR1DockWidget(QDockWidget):
         row_thr.addWidget(btn_thr)
         g2_lay.addLayout(row_thr)
 
-        self.btn_run_idx = QPushButton("2. Calcular Índices e Extrair Dados das Parcelas")
+        self.btn_run_idx = QPushButton("2. Calcular Índices e Extrair Dados (Talhões / Parcelas)")
         self.btn_run_idx.setStyleSheet(action_btn_stylesheet("#157006"))
         self.btn_run_idx.clicked.connect(self._run_step2_primary)
         g2_lay.addWidget(self.btn_run_idx)
 
         lay.addWidget(grp2)
 
-        # ETAPA 3
-        grp3 = QGroupBox("3. Estatística Experimental e Relatório")
-        grp3.setStyleSheet(step_box_stylesheet("#00695C", self._dark))
+        # ETAPA 3 (Modo Talhões como padrão em primeiro plano, mantendo Modo Experimental)
+        grp3 = QGroupBox("3. Análise de Talhões, Séries e Experimentos")
+        grp3.setStyleSheet(step_box_stylesheet("#2E4053", self._dark))
         g3_lay = QVBoxLayout(grp3)
         g3_lay.setSpacing(6)
 
         row_g3_hdr = QHBoxLayout()
         lbl_st = QLabel(
-            "DIC, DBC, DQL, Fatorial Duplo, Split-Plot, Talhões (sem ANOVA), Séries (AACVV) • "
+            "Talhões (subamostragem intra-talhão + Zonas ML/Gi*), Séries Temporais (Δ mapa + Manchas Persistentes + AACVV) e Experimentos (DIC/DBC/DQL/Fatorial/Split-Plot) • "
             "Produto: JSON + PDF Cartográfico 300 DPI (.xlsx e .R opcionais)."
         )
         lbl_st.setWordWrap(True)
         lbl_st.setStyleSheet("font-size: 8.8pt;")
         row_g3_hdr.addWidget(lbl_st, 1)
         row_g3_hdr.addWidget(
-            self._make_section_help_btn(3, "Ajuda da Etapa 3: Delineamentos, Talhões, Séries Temporais, JSON e PDF Cartográfico")
+            self._make_section_help_btn(3, "Ajuda da Etapa 3: Talhões, ML/Manchas, Séries Temporais, Delineamentos, JSON e PDF Cartográfico")
         )
         g3_lay.addLayout(row_g3_hdr)
 
-        btn_stats = QPushButton("3A. Parcelas Experimentais (DIC / DBC / DQL / Fatorial / Split-Plot)")
-        btn_stats.setToolTip("ANOVA, pressupostos (Shapiro/Bartlett/Levene) e Tukey-Kramer para DIC, DBC, DQL, Fatorial Duplo e Parcelas Subdivididas")
-        btn_stats.setStyleSheet(action_btn_stylesheet("#00695C"))
-        btn_stats.clicked.connect(self._run_stats_pipeline)
-        g3_lay.addWidget(btn_stats)
+        self.btn_field_stats = QPushButton("3A. Análise de Talhões (Padrão — Sem ANOVA)")
+        self.btn_field_stats.setToolTip(
+            "Avaliação dentro/entre talhões sem ANOVA (subamostragem intra-talhão, tamanho de efeito Cliff's δ / ε², "
+            "quadrante Vigor×IUD%, Zonas ML K-Means++ e Manchas Espaciais Getis-Ord Gi*)"
+        )
+        self.btn_field_stats.setStyleSheet(action_btn_stylesheet("#2E4053"))
+        self.btn_field_stats.clicked.connect(self._run_field_plot_stats_pipeline)
+        g3_lay.addWidget(self.btn_field_stats)
 
-        btn_field_stats = QPushButton("3B. Análise de Talhões (Sem ANOVA)")
-        btn_field_stats.setToolTip("Avaliação dentro de cada talhão ou comparação entre talhões sem delineamento experimental (Teste t, Mann-Whitney e Kruskal-Wallis)")
-        btn_field_stats.setStyleSheet(action_btn_stylesheet("#2E4053"))
-        btn_field_stats.clicked.connect(self._run_field_plot_stats_pipeline)
-        g3_lay.addWidget(btn_field_stats)
+        self.btn_ts_stats = QPushButton("3B. Séries Temporais (Multi-Datas — Talhões / Experimentos)")
+        self.btn_ts_stats.setToolTip(
+            "Comparação temporal por Índice e Camadas em 2+ datas (malha intra-talhão, gráfico de linhas + zonas, "
+            "mapa Δ Índice, Manchas Persistentes Espaço-Temporais + Trajetórias e opção experimental)"
+        )
+        self.btn_ts_stats.setStyleSheet(action_btn_stylesheet("#5B2C6F"))
+        self.btn_ts_stats.clicked.connect(self._run_time_series_pipeline)
+        g3_lay.addWidget(self.btn_ts_stats)
 
-        btn_ts_stats = QPushButton("3C. Séries Temporais (Multi-Datas)")
-        btn_ts_stats.setToolTip("Comparação temporal do mesmo local em 2 ou mais datas (1 talhão, vários talhões ou parcelas experimentais; AACVV, testes pareados e Friedman)")
-        btn_ts_stats.setStyleSheet(action_btn_stylesheet("#5B2C6F"))
-        btn_ts_stats.clicked.connect(self._run_time_series_pipeline)
-        g3_lay.addWidget(btn_ts_stats)
+        self.btn_stats = QPushButton("3C. Parcelas Experimentais (DIC / DBC / DQL / Fatorial / Split-Plot)")
+        self.btn_stats.setToolTip(
+            "ANOVA, pressupostos (Shapiro/Bartlett/Levene), Tukey-Kramer (qualitativos) e Regressão Polinomial 1º–3º grau "
+            "com Desvio da Regressão e Dose Ótima (quantitativos) para DIC, DBC, DQL, Fatorial Duplo e Parcelas Subdivididas"
+        )
+        self.btn_stats.setStyleSheet(action_btn_stylesheet("#00695C"))
+        self.btn_stats.clicked.connect(self._run_stats_pipeline)
+        g3_lay.addWidget(self.btn_stats)
         lay.addWidget(grp3)
 
         self.lbl_status = QLabel("Pronto para processar.")
@@ -572,8 +584,10 @@ class GemapSR1DockWidget(QDockWidget):
             if saved_grp is not None:
                 self.chk_group_outputs.setChecked(bool(saved_grp))
             saved_dt = load_project_setting("dock_img_date", default="", scope="gemap_sr1")
-            if saved_dt and len("".join(c for c in str(saved_dt) if c.isdigit())) == 6:
-                self.txt_img_date.setText(str(saved_dt))
+            if saved_dt:
+                dt_digits = "".join(c for c in str(saved_dt) if c.isdigit())
+                if len(dt_digits) in (6, 8):
+                    self.txt_img_date.setText(format_date_ddmmaaaa(str(saved_dt)))
         except Exception:
             pass
 
@@ -639,10 +653,10 @@ class GemapSR1DockWidget(QDockWidget):
             try:
                 disc = discover_bands_in_source(p_clean)
                 d6 = disc.get("detected_date")
-                if d6 and len(d6) == 6:
+                if d6 and len(d6) in (6, 8):
                     cur_digits = "".join(ch for ch in self.txt_img_date.text() if ch.isdigit())
-                    if len(cur_digits) < 6:
-                        self.txt_img_date.setText(f"{d6[:2]}/{d6[2:4]}/{d6[4:6]}")
+                    if len(cur_digits) < 8:
+                        self.txt_img_date.setText(format_date_ddmmaaaa(d6))
                 if disc.get("is_sentinel2"):
                     self.cmb_sensor.blockSignals(True)
                     self.cmb_sensor.setCurrentIndex(2)
@@ -822,7 +836,7 @@ class GemapSR1DockWidget(QDockWidget):
             self.btn_run_idx.setText("2. Processar Termal DJI / CWSI")
             self.cmb_sensor.setEnabled(False)
         else:
-            self.btn_run_idx.setText("2. Calcular Índices e Extrair Dados das Parcelas")
+            self.btn_run_idx.setText("2. Calcular Índices e Extrair Dados (Talhões / Parcelas)")
             if not respect_sensor_lock:
                 self.cmb_sensor.setEnabled(True)
 
@@ -894,10 +908,15 @@ class GemapSR1DockWidget(QDockWidget):
         if len(digits) == 6:
             return digits
         if len(digits) == 8:
-            if int(digits[:2]) <= 31 and int(digits[2:4]) <= 12:
-                return digits[:4] + digits[6:8]
-            if int(digits[:4]) >= 1900:
+            # ISO explícito (YYYY-MM-DD ou YYYYMMDD válido com ano 1900..2199)
+            is_iso_fmt = (len(raw) >= 10 and raw[4] in ("-", "/") and raw[:4].isdigit())
+            y_hi = int(digits[:4])
+            m_mid = int(digits[4:6])
+            d_lo = int(digits[6:8])
+            if is_iso_fmt or (1900 <= y_hi <= 2199 and 1 <= m_mid <= 12 and 1 <= d_lo <= 31 and not (len(raw) >= 10 and raw[2] in ("/", "-"))):
                 return digits[6:8] + digits[4:6] + digits[2:4]
+            if 1 <= int(digits[:2]) <= 31 and 1 <= int(digits[2:4]) <= 12:
+                return digits[:4] + digits[6:8]
         return datetime.date.today().strftime("%d%m%y")
 
     def _common_edge_buffer_params(self):

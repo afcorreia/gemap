@@ -221,9 +221,30 @@ def resolve_index_technical_info(index_name="", bundle=None, raster_layer=None):
     elif raster_layer is not None and hasattr(raster_layer, "name"):
         candidates.append(str(raster_layer.name() or ""))
 
+    is_delta = any(
+        _re.match(r"^(?:DELTA|DIF_TEMPORAL)_", str(raw or "").strip().upper())
+        for raw in candidates
+    )
+
+    def _wrap_delta(info_dict):
+        if not is_delta:
+            return info_dict
+        base_code = str(info_dict.get("code") or "INDICE")
+        base_title = str(info_dict.get("title") or base_code)
+        base_formula = str(info_dict.get("formula") or "")
+        base_rat = str(info_dict.get("rationale") or "")
+        return {
+            "code": f"Δ {base_code}",
+            "title": f"Diferença Temporal — {base_title}",
+            "formula": f"Δ = {base_code}(Final) − {base_code}(Inicial) | {base_formula}",
+            "rationale": f"Valores positivos (+) indicam ganho temporal e negativos (−) queda entre a 1ª e a última data. {base_rat}",
+            "reference": str(info_dict.get("reference") or "GEMAP SR1"),
+        }
+
     fallback_tok = ""
     for raw in candidates:
         tok = _re.sub(r"_(?:20\d{6}|\d{6})(?:_a_\d{6})?$", "", str(raw or "").strip()).upper()
+        tok = _re.sub(r"^(?:DELTA|DIF_TEMPORAL)_", "", tok)
         tok = _re.sub(r"_(?:MED|MDN|DP|MIN|MAX|P10|P90|IUD|P_ALTO|P_MEDIO|P_BAIXO)$", "", tok)
         tok_clean = _re.sub(r"[^A-Z0-9_]+", "_", tok).strip("_")
         if not tok_clean:
@@ -232,23 +253,23 @@ def resolve_index_technical_info(index_name="", bundle=None, raster_layer=None):
             fallback_tok = tok_clean
 
         if tok_clean in INDEX_TECHNICAL_CATALOG:
-            return dict(INDEX_TECHNICAL_CATALOG[tok_clean])
+            return _wrap_delta(dict(INDEX_TECHNICAL_CATALOG[tok_clean]))
         if tok_clean in INDEX_TECHNICAL_ALIASES:
-            return dict(INDEX_TECHNICAL_CATALOG[INDEX_TECHNICAL_ALIASES[tok_clean]])
+            return _wrap_delta(dict(INDEX_TECHNICAL_CATALOG[INDEX_TECHNICAL_ALIASES[tok_clean]]))
 
         for key in _CATALOG_MATCH_ORDER:
             if _re.search(rf"(?:^|_){_re.escape(key)}(?:_|$)", tok_clean):
                 canon = INDEX_TECHNICAL_ALIASES.get(key, key)
-                return dict(INDEX_TECHNICAL_CATALOG[canon])
+                return _wrap_delta(dict(INDEX_TECHNICAL_CATALOG[canon]))
 
     clean_label = fallback_tok or "INDICE"
-    return {
+    return _wrap_delta({
         "code": clean_label,
         "title": f"Variável Espacial ({clean_label})",
         "formula": "Raster analítico contínuo pré-processado (02D)",
         "rationale": "Estatística zonal e classificação espacial em zonas de desempenho agronômico.",
         "reference": "GEMAP SR1",
-    }
+    })
 
 _ORBITAL_MS_INDICES = ("OSAVI", "NDVI", "GNDVI", "NDRE", "SAVI", "MSAVI", "CIRE")
 

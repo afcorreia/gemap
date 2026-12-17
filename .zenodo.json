@@ -1,6 +1,7 @@
 {
-  "title": "GEMAP SR1 — Suíte de Fenotipagem Agrícola, Sensoriamento Remoto, Termografia DJI e Estatística para QGIS",
-  "version": "0.40.0",
+  "title": "GEMAP SR1 — Suíte de Fenotipagem Agrícola, Sensoriamento Remoto, Termografia DJI, Machine Learning e Estatística para QGIS",
+  "version": "0.50.0",
+  "publication_date": "2026-12-17",
   "upload_type": "software",
   "license": "GPL-3.0-or-later",
   "access_right": "open",
@@ -70,13 +71,18 @@
     "índices espectrais",
     "Sentinel-2",
     "VANT",
+    "Agisoft Metashape",
     "termografia",
     "CWSI",
     "plantas daninhas",
     "estatística experimental",
+    "regressão polinomial",
+    "tratamentos quantitativos",
     "quadrado latino",
     "fatorial duplo",
     "parcelas subdivididas",
+    "machine learning",
+    "manchas persistentes",
     "PDF cartográfico",
     "GEMAP",
     "Unioeste"
@@ -88,6 +94,6 @@
       "resource_type": "software"
     }
   ],
-  "description": "<p><strong>GEMAP SR1 (v0.40.0)</strong> é um complemento modular de Processing e interface gráfica para <strong>QGIS 3.34 LTR+ e QGIS 4.x (PyQt6 / GDAL 4)</strong> desenvolvido pelo <strong>Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisão (GEMAP)</strong> do Centro de Ciências Agrárias (CCA) da Universidade Estadual do Oeste do Paraná (<strong>Unioeste</strong> — Campus Marechal Cândido Rondon).</p><p>A versão 0.40.0 consolida a Prancha Cartográfica profissional multipáginas em 300 DPI (via <code>QgsPrintLayout</code> nativo e JSON canônico Schema 1.0): campos independentes de <strong>Responsável Técnico</strong> e <strong>Instituição de Pesquisa</strong> nas opções do relatório, na Prancha (Pág. 1) e no Laudo (Pág. 2); quadro de <strong>Legenda</strong> limpo (sem <code>Banda 1 (Gray)</code>, títulos diferenciados e rampa com 3 casas decimais) acompanhado de <strong>ficha técnica dinâmica com fórmula matemática, base lógica e referência científica</strong> específica para cada índice/produto da prancha (13 índices espectrais, Temp °C, CWSI, Plantas Daninhas, FCV%, CHM e LAI); <strong>rótulos transparentes com halo tipográfico</strong> e rotação longitudinal automática via <code>orientedMinimumBoundingBox</code> exibindo 100% das parcelas/talhões sem sobreposição no formato compacto (Tratamento/Bloco ou Talhão + média + classes A/M/B); e grade de coordenadas inferior e direita vertical (6,5 pt, sem decimais) — integrados ao Editor Interativo 1D de Croqui/Talhões, motor GeoTIFF tiled/BigTIFF assíncrono e delineamentos experimentais nativos (DIC, DBC, DQL, Fatorial Duplo e Split-Plot com Satterthwaite 1946).</p>",
+  "description": "<p><strong>GEMAP SR1 (v0.50.0)</strong> é um complemento modular de Processing e interface gráfica para <strong>QGIS 3.34 LTR+ e QGIS 4.x (PyQt6 / GDAL 4)</strong> desenvolvido pelo <strong>Grupo de Pesquisa em Geoprocessamento, Meio Ambiente e Agricultura de Precisão (GEMAP)</strong> do Centro de Ciências Agrárias (CCA) da Universidade Estadual do Oeste do Paraná (<strong>Unioeste</strong> — Campus Marechal Cândido Rondon).</p><p>A versão <strong>0.50.0</strong> consolida o <strong>Modo Talhões Comerciais como padrão</strong>, o motor nativo de <strong>Machine Learning Espacial</strong> em NumPy/SciPy (<strong>K-Means++</strong> com Silhouette, <strong>PCA/SVD</strong>, <strong>Moran Global</strong>, <strong>Getis-Ord Gi*</strong> e <strong>Manchas Persistentes Espaço-Temporais</strong>), o suporte completo a <strong>Tratamentos Quantitativos (Doses + Unidades)</strong> nas Etapas 1 e 3 e o motor nativo de <strong>Regressão Polinomial (1º, 2º e 3º graus)</strong> com decomposição sequencial/ortogonal da SQ, <strong>Desvio da Regressão (Lack of Fit)</strong>, R², <strong>Dose Ótima (x*)</strong> e desdobramento fatorial/split-plot (Satterthwaite 1946). Os resultados são entregues no produto único <strong>JSON canônico (Schema 1.0) + PDF Cartográfico Multipáginas 300 DPI</strong> via <code>QgsPrintLayout</code> nativo com <strong>vírgula decimal pt-BR exclusiva na apresentação PDF/HTML/gráficos</strong> (ponto decimal preservado em CSV/XLSX/GPKG/JSON/R), datas <code>DD/MM/AAAA</code>, blocos de <strong>Fonte do Raster</strong> e <strong>Qualidade da Imagem (QA)</strong>, guia <code>COMO LER OS RÓTULOS NO MAPA</code>, alertas visuais automáticos de pressupostos (<code>⚠ Atenção:</code>) e exportações <code>.xlsx</code> e <code>.R</code> (<code>ExpDes.pt</code>) opcionais, acompanhados de tutorial completo para ortomosaicos do <strong>Agisoft Metashape</strong>.</p>",
   "notes": "DOI oficial (Zenodo): https://doi.org/10.5281/zenodo.24841165. Equipe GEMAP consolidada com os 11 nomes oficiais sincronizados diretamente dos registros públicos do ORCID."
 }

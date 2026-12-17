@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Assistente de Execução Contextual (Opção A — GEMAP SR1 v0.30.0).
+"""Assistente de Execução Contextual (Opção A — GEMAP SR1 v0.50.0).
 Exibe exclusivamente as opções pertinentes à fonte, bandas físicas reais,
 sensor, perfil agronômico e camada de parcelas já definidos no painel lateral."""
 import os
@@ -42,7 +42,7 @@ from qgis.core import (
 
 from .styles import action_btn_stylesheet, is_dark_theme, step_box_stylesheet
 from ..core.qt_compat import FRAME_NO_FRAME, FRAME_STYLED_PANEL
-from ..core.raster_ops import ALL_INDICES_LIST, infer_metric_name_from_layer
+from ..core.raster_ops import ALL_INDICES_LIST, format_date_display_pt, infer_metric_name_from_layer
 from ..core.version import PLUGIN_TITLE, PLUGIN_VERSION
 from ..core.workflow_specs import (
     INDEX_LABELS_PT,
@@ -265,7 +265,7 @@ class GemapContextualExecutionDialog(QDialog):
             gsd_s = "N/D"
 
         d6 = self.img_date_ddmmaa
-        d_fmt = f"{d6[:2]}/{d6[2:4]}/{d6[4:6]}" if len(d6) == 6 else d6
+        d_fmt = format_date_display_pt(d6) or d6
 
         if self.has_plot_layer:
             buf_s = f" (bordadura {self.edge_buffer_dist:.2f} m)" if self.use_edge_buffer else ""
@@ -275,7 +275,7 @@ class GemapContextualExecutionDialog(QDialog):
 
         lines = [
             f"<b>Fonte:</b> {_esc(self._source_display_name())} &nbsp;|&nbsp; <b>GSD:</b> {_esc(gsd_s)} &nbsp;|&nbsp; <b>Data:</b> {_esc(d_fmt)}",
-            f"<b>Parcelas:</b> {_esc(plot_s)}",
+            f"<b>Talhões / Parcelas:</b> {_esc(plot_s)}",
         ]
 
         extras = []
@@ -596,7 +596,7 @@ class GemapContextualExecutionDialog(QDialog):
 
         # 5. Métricas avançadas por parcela (CRIADAS APENAS se houver camada de parcelas!)
         if self.ctx["show_plot_metrics"]:
-            self.chk_adv_metrics = QCheckBox("Calcular percentis P10, P90 e Índice de Uniformidade (IUD%) por parcela")
+            self.chk_adv_metrics = QCheckBox("Calcular percentis P10, P90 e Índice de Uniformidade (IUD%) por talhão / parcela")
             self.chk_adv_metrics.setChecked(True)
             body_lay.addWidget(self.chk_adv_metrics)
 
@@ -695,7 +695,7 @@ class GemapContextualExecutionDialog(QDialog):
 
         if self.ctx["show_plot_metrics"]:
             self.chk_weed_fcv = QCheckBox(
-                "Incluir cobertura vegetal geral da parcela (FCV_Pct e Solo_Sup_Pct)"
+                "Incluir cobertura vegetal geral do talhão / parcela (FCV_Pct e Solo_Sup_Pct)"
             )
             self.chk_weed_fcv.setChecked(True)
             body_lay.addWidget(self.chk_weed_fcv)
@@ -718,7 +718,7 @@ class GemapContextualExecutionDialog(QDialog):
         grp_tv.setStyleSheet(step_box_stylesheet("#D84315", self._dark))
         tv_lay = QVBoxLayout(grp_tv)
         tv_lay.setSpacing(5)
-        self.chk_calc_temp_c = QCheckBox("Temperatura Foliar / Dossel (°C) — Temp_C")
+        self.chk_calc_temp_c = QCheckBox("Temperatura Foliar / Dossel (°C) — TempC")
         self.chk_calc_temp_c.setChecked(True)
         self.chk_calc_cwsi = QCheckBox("Índice de Estresse Hídrico — CWSI (0 a 1)")
         self.chk_calc_cwsi.setChecked(True)
@@ -802,7 +802,7 @@ class GemapContextualExecutionDialog(QDialog):
             self._build_spatial_filter_group(body_lay)
 
         if self.ctx["show_plot_metrics"]:
-            self.chk_adv_metrics = QCheckBox("Calcular percentis P10, P90 e Índice de Uniformidade (IUD%) por parcela")
+            self.chk_adv_metrics = QCheckBox("Calcular percentis P10, P90 e Índice de Uniformidade (IUD%) por talhão / parcela")
             self.chk_adv_metrics.setChecked(True)
             body_lay.addWidget(self.chk_adv_metrics)
 
@@ -879,7 +879,7 @@ class GemapContextualExecutionDialog(QDialog):
             self._build_spatial_filter_group(body_lay)
 
         if self.ctx["show_plot_metrics"]:
-            self.chk_adv_metrics = QCheckBox("Calcular percentis P10, P90 e Índice de Uniformidade (IUD%) por parcela")
+            self.chk_adv_metrics = QCheckBox("Calcular percentis P10, P90 e Índice de Uniformidade (IUD%) por talhão / parcela")
             self.chk_adv_metrics.setChecked(True)
             body_lay.addWidget(self.chk_adv_metrics)
 

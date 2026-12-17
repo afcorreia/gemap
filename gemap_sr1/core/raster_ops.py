@@ -183,15 +183,121 @@ def resolve_agronomic_profile_defaults(profile_code, sensor_preset):
 def normalize_img_date_ddmmaa(raw_str=None):
     """Normaliza data para o padrão DDMMAA (6 dígitos). Se vazia, usa a data atual."""
     if raw_str:
-        digits = "".join(ch for ch in str(raw_str) if ch.isdigit())
+        s = str(raw_str).strip()
+        # 1. ISO explícito YYYY-MM-DD ou YYYY/MM/DD (prioritário sobre DDMM para evitar ambiguidade em anos 2001..2031)
+        m_iso = _re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$", s)
+        if m_iso:
+            y, m, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+            if 1900 <= y <= 2199 and 1 <= m <= 12 and 1 <= d <= 31:
+                return f"{d:02d}{m:02d}{y % 100:02d}"
+        # 2. DMY explícito DD/MM/AA ou DD/MM/AAAA (ou com hífen)
+        m_dmy = _re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})$", s)
+        if m_dmy:
+            d, m = int(m_dmy.group(1)), int(m_dmy.group(2))
+            y_raw = m_dmy.group(3)
+            if 1 <= d <= 31 and 1 <= m <= 12:
+                yy = int(y_raw[-2:])
+                return f"{d:02d}{m:02d}{yy:02d}"
+        # 3. Somente dígitos (6 ou 8 dígitos)
+        digits = "".join(ch for ch in s if ch.isdigit())
         if len(digits) == 6:
             return digits
         if len(digits) == 8:
-            if int(digits[:2]) <= 31 and int(digits[2:4]) <= 12:
-                return digits[:4] + digits[6:8]
-            if int(digits[:4]) >= 1900:
+            y_first = int(digits[:4])
+            if 1900 <= y_first <= 2199 and 1 <= int(digits[4:6]) <= 12 and 1 <= int(digits[6:8]) <= 31:
                 return digits[6:8] + digits[4:6] + digits[2:4]
+            if 1 <= int(digits[:2]) <= 31 and 1 <= int(digits[2:4]) <= 12 and 1900 <= int(digits[4:8]) <= 2199:
+                return digits[:4] + digits[6:8]
     return _dt.date.today().strftime("%d%m%y")
+
+
+def _expand_two_digit_year(yy):
+    yi = int(yy)
+    return (2000 + yi) if yi <= 79 else (1900 + yi)
+
+
+def format_date_ddmmaaaa(raw_str=""):
+    """Converte data (DDMMAA, DD/MM/AA, DDMMAAAA, YYYY-MM-DD ou ISO) para exibição DD/MM/AAAA."""
+    s = str(raw_str or "").strip()
+    if not s:
+        return ""
+
+    # 1. ISO (YYYY-MM-DD ou YYYY/MM/DD, com ou sem sufixo de hora)
+    m_iso = _re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$", s)
+    if m_iso:
+        y, m, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        if 1900 <= y <= 2199 and 1 <= m <= 12 and 1 <= d <= 31:
+            return f"{d:02d}/{m:02d}/{y:04d}"
+
+    # 2. Barra ou hífen DD/MM/AA ou DD/MM/AAAA
+    m_dmy = _re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})$", s)
+    if m_dmy:
+        d, m = int(m_dmy.group(1)), int(m_dmy.group(2))
+        y_raw = m_dmy.group(3)
+        y = int(y_raw) if len(y_raw) == 4 else _expand_two_digit_year(y_raw)
+        if 1900 <= y <= 2199 and 1 <= m <= 12 and 1 <= d <= 31:
+            return f"{d:02d}/{m:02d}/{y:04d}"
+
+    # 3. Somente dígitos puros (6 ou 8 dígitos)
+    if _re.fullmatch(r"\d{6}|\d{8}", s):
+        if len(s) == 6:
+            d, m, y = int(s[0:2]), int(s[2:4]), _expand_two_digit_year(s[4:6])
+            if 1 <= m <= 12 and 1 <= d <= 31:
+                return f"{d:02d}/{m:02d}/{y:04d}"
+        else:
+            y_first = int(s[0:4])
+            if 1900 <= y_first <= 2199 and 1 <= int(s[4:6]) <= 12 and 1 <= int(s[6:8]) <= 31:
+                return f"{int(s[6:8]):02d}/{int(s[4:6]):02d}/{y_first:04d}"
+            d_first, m_first, y_last = int(s[0:2]), int(s[2:4]), int(s[4:8])
+            if 1900 <= y_last <= 2199 and 1 <= m_first <= 12 and 1 <= d_first <= 31:
+                return f"{d_first:02d}/{m_first:02d}/{y_last:04d}"
+
+    return s
+
+
+def format_date_display_pt(raw_str=""):
+    """Formata data simples ou intervalo de série temporal para exibição PT-BR (DD/MM/AAAA ou DD/MM/AAAA a DD/MM/AAAA)."""
+    s = str(raw_str or "").strip()
+    if not s:
+        return ""
+
+    # Intervalo DDMMAA_a_DDMMAA ou 'DD/MM/AA a DD/MM/AA'
+    m_span = _re.match(
+        r"^(\d{6}|\d{8}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})"
+        r"(?:_a_|\s+a\s+)"
+        r"(\d{6}|\d{8}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})$",
+        s,
+        flags=_re.IGNORECASE,
+    )
+    if m_span:
+        return f"{format_date_ddmmaaaa(m_span.group(1))} a {format_date_ddmmaaaa(m_span.group(2))}"
+
+    # Comparação de passos 'DD/MM/AA -> DD/MM/AA' ou com seta unicode
+    m_arrow = _re.match(
+        r"^(\d{6}|\d{8}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})"
+        r"\s*(->|→)\s*"
+        r"(\d{6}|\d{8}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})$",
+        s,
+    )
+    if m_arrow:
+        return f"{format_date_ddmmaaaa(m_arrow.group(1))} {m_arrow.group(2)} {format_date_ddmmaaaa(m_arrow.group(3))}"
+
+    return format_date_ddmmaaaa(s)
+
+
+def format_iso_datetime_pt(iso_str=""):
+    """Converte timestamp ISO (YYYY-MM-DDTHH:MM:SS) para formato brasileiro DD/MM/AAAA HH:MM:SS."""
+    s = str(iso_str or "").strip()
+    if not s:
+        return ""
+    m = _re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}:\d{2}(?::\d{2})?))?", s)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1900 <= y <= 2199 and 1 <= mo <= 12 and 1 <= d <= 31:
+            dt_pt = f"{d:02d}/{mo:02d}/{y:04d}"
+            tm = m.group(4)
+            return f"{dt_pt} {tm}" if tm else dt_pt
+    return format_date_display_pt(s)
 
 
 def _gdal_open_safe(path):
@@ -1439,6 +1545,7 @@ def _strip_report_prefixes(raw_name):
 def parse_layer_index_and_date(layer_name, fallback_date=""):
     """Extrai o nome do índice (sanitizado, sem duplicação de prefixos) e a data DDMMAA."""
     clean = os.path.splitext(os.path.basename(str(layer_name or "").strip()))[0]
+    clean = _re.sub(r"_r\d+$", "", clean, flags=_re.IGNORECASE)
     clean = _strip_report_prefixes(clean)
     m_span = _re.search(r"_(\d{6}_a_\d{6})$", clean)
     if m_span:
@@ -1453,3 +1560,390 @@ def parse_layer_index_and_date(layer_name, fallback_date=""):
         return _sanitize_index_token(prefix), m2.group(1)
     prefix = _strip_report_prefixes(clean)
     return _sanitize_index_token(prefix), normalize_img_date_ddmmaa(fallback_date)
+
+
+def _ogr_srs_from_wkt_traditional(wkt_str):
+    srs = osr.SpatialReference()
+    if wkt_str:
+        srs.ImportFromWkt(wkt_str)
+    if hasattr(osr, "OAMS_TRADITIONAL_GIS_ORDER"):
+        srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    return srs
+
+
+def _rasterize_ogr_geom_mask(ogr_geom, win_gt, buf_w, buf_h, srs):
+    mem_drv = gdal.GetDriverByName("MEM")
+    mask_ds = mem_drv.Create("", int(buf_w), int(buf_h), 1, gdal.GDT_Byte)
+    mask_ds.SetGeoTransform(win_gt)
+    if srs is not None:
+        mask_ds.SetProjection(srs.ExportToWkt())
+    mask_ds.GetRasterBand(1).Fill(0)
+
+    vec_drv = ogr.GetDriverByName("MEM") or ogr.GetDriverByName("Memory")
+    vds = vec_drv.CreateDataSource("mem_poly")
+    vlyr = vds.CreateLayer("poly", srs, ogr.wkbPolygon)
+    ft = ogr.Feature(vlyr.GetLayerDefn())
+    ft.SetGeometry(ogr_geom)
+    vlyr.CreateFeature(ft)
+    gdal.RasterizeLayer(mask_ds, [1], vlyr, burn_values=[1], options=["ALL_TOUCHED=TRUE"])
+    mask_arr = mask_ds.GetRasterBand(1).ReadAsArray()
+    mask_ds = None
+    vds = None
+    return mask_arr
+
+
+def extract_paired_spatial_grid_series(series_items, index_name="", id_col="Plot_ID", target_cells=36):
+    """Extrai malha fixa de sub-blocos espaciais pareados (coordenadas físicas idênticas X,Y)
+    dentro de cada talhão/unidade a partir dos rasters analíticos de cada data da série temporal.
+    Permite testes longitudinais pareados (t pareado, Wilcoxon, Friedman+Holm e r espacial)
+    mesmo quando há apenas 1 único talhão (N = 1 polígono)."""
+    if not series_items or len(series_items) < 2:
+        return {"by_unit": {}, "n_rasters_matched": 0, "index_name": str(index_name or "")}
+
+    n_dates = len(series_items)
+    # Coleta geometria de referência (WKB + CRS WKT) por unidade uid
+    unit_geom_ref = {}
+    for it in series_items:
+        gmap = it.get("unit_geoms") or {}
+        for uid, ginfo in gmap.items():
+            if uid not in unit_geom_ref and ginfo and ginfo.get("wkb"):
+                unit_geom_ref[uid] = ginfo
+        if not gmap and it.get("ref_layer") is not None:
+            vl = it["ref_layer"]
+            try:
+                fnames = [f.name() for f in vl.fields()]
+                crs_wkt = vl.crs().toWkt() if vl.crs().isValid() else ""
+                for r_i, ft in enumerate(vl.getFeatures()):
+                    if not ft.hasGeometry() or ft.geometry().isEmpty():
+                        continue
+                    raw_uid = ft[id_col] if (id_col and id_col in fnames) else None
+                    uid = (
+                        str(raw_uid).strip()
+                        if (raw_uid is not None and str(raw_uid).strip() != "")
+                        else f"Unidade_{r_i + 1:02d}"
+                    )
+                    if uid not in unit_geom_ref:
+                        unit_geom_ref[uid] = {"wkb": bytes(ft.geometry().asWkb()), "crs_wkt": crs_wkt}
+            except Exception:
+                pass
+
+    if not unit_geom_ref:
+        return {"by_unit": {}, "n_rasters_matched": 0, "index_name": str(index_name or "")}
+
+    # Define a grade determinística fixa Gx x Gy no envelope nativo de cada polígono
+    unit_specs = {}
+    for uid, ginfo in unit_geom_ref.items():
+        og = ogr.CreateGeometryFromWkb(ginfo["wkb"])
+        if og is None or og.IsEmpty():
+            continue
+        xmin, xmax, ymin, ymax = og.GetEnvelope()
+        w_env = max(float(xmax - xmin), 1e-9)
+        h_env = max(float(ymax - ymin), 1e-9)
+        aspect = min(4.0, max(0.25, w_env / h_env))
+        gx = int(max(3, min(10, round(math.sqrt(float(target_cells) * aspect)))))
+        gy = int(max(3, min(10, round(float(target_cells) / float(gx)))))
+        unit_specs[uid] = {
+            "geom": og,
+            "crs_wkt": ginfo.get("crs_wkt", ""),
+            "xmin": float(xmin),
+            "xmax": float(xmax),
+            "ymin": float(ymin),
+            "ymax": float(ymax),
+            "gx": gx,
+            "gy": gy,
+            "n_cells": gx * gy,
+        }
+
+    by_unit = {uid: {} for uid in unit_specs}
+    n_rasters_matched = 0
+
+    for d_i, it in enumerate(series_items):
+        rpath = str(it.get("raster_path") or "").strip()
+        if not rpath or not os.path.isfile(rpath):
+            continue
+        ds = _gdal_open_safe(rpath)
+        if ds is None:
+            continue
+        try:
+            gt = ds.GetGeoTransform()
+            if not gt:
+                continue
+            inv_gt = gdal.InvGeoTransform(gt)
+            if not inv_gt:
+                continue
+            ras_w = int(ds.RasterXSize)
+            ras_h = int(ds.RasterYSize)
+            ras_srs = _ogr_srs_from_wkt_traditional(ds.GetProjection())
+            band = ds.GetRasterBand(1)
+            nd = band.GetNoDataValue()
+            n_rasters_matched += 1
+
+            for uid, spec in unit_specs.items():
+                poly_srs = _ogr_srs_from_wkt_traditional(spec["crs_wkt"]) if spec["crs_wkt"] else ras_srs
+                need_xform = bool(
+                    spec["crs_wkt"]
+                    and ds.GetProjection()
+                    and not poly_srs.IsSame(ras_srs)
+                )
+                og_work = spec["geom"].Clone()
+                inv_ct = None
+                if need_xform:
+                    try:
+                        ct = osr.CoordinateTransformation(poly_srs, ras_srs)
+                        og_work.Transform(ct)
+                        inv_ct = osr.CoordinateTransformation(ras_srs, poly_srs)
+                    except Exception:
+                        continue
+
+                r_xmin, r_xmax, r_ymin, r_ymax = og_work.GetEnvelope()
+                corners_px = [
+                    gdal.ApplyGeoTransform(inv_gt, cx, cy)
+                    for cx, cy in ((r_xmin, r_ymin), (r_xmax, r_ymin), (r_xmax, r_ymax), (r_xmin, r_ymax))
+                ]
+                px_xs = [c[0] for c in corners_px]
+                px_ys = [c[1] for c in corners_px]
+                xoff = max(0, int(math.floor(min(px_xs))))
+                yoff = max(0, int(math.floor(min(px_ys))))
+                xend = min(ras_w, int(math.ceil(max(px_xs))))
+                yend = min(ras_h, int(math.ceil(max(px_ys))))
+                win_w = xend - xoff
+                win_h = yend - yoff
+                if win_w <= 0 or win_h <= 0:
+                    continue
+
+                max_dim = 512
+                scale_f = max(win_w / float(max_dim), win_h / float(max_dim), 1.0)
+                buf_w = max(1, int(round(win_w / scale_f)))
+                buf_h = max(1, int(round(win_h / scale_f)))
+
+                raw_arr = band.ReadAsArray(xoff, yoff, win_w, win_h, buf_xsize=buf_w, buf_ysize=buf_h)
+                if raw_arr is None:
+                    continue
+                arr = raw_arr.astype(np.float64)
+                sx = win_w / float(buf_w)
+                sy = win_h / float(buf_h)
+                win_gt = (
+                    gt[0] + xoff * gt[1] + yoff * gt[2],
+                    gt[1] * sx,
+                    gt[2] * sy,
+                    gt[3] + xoff * gt[4] + yoff * gt[5],
+                    gt[4] * sx,
+                    gt[5] * sy,
+                )
+
+                mask_arr = _rasterize_ogr_geom_mask(og_work, win_gt, buf_w, buf_h, ras_srs)
+                valid = (mask_arr == 1) & np.isfinite(arr) & (arr > -9000.0)
+                if nd is not None and math.isfinite(float(nd)):
+                    valid &= ~np.isclose(arr, float(nd), rtol=0.0, atol=1e-6)
+                if not np.any(valid):
+                    continue
+
+                rows_v, cols_v = np.nonzero(valid)
+                vals_v = arr[rows_v, cols_v]
+                rx = win_gt[0] + (cols_v + 0.5) * win_gt[1] + (rows_v + 0.5) * win_gt[2]
+                ry = win_gt[3] + (cols_v + 0.5) * win_gt[4] + (rows_v + 0.5) * win_gt[5]
+
+                if inv_ct is not None:
+                    try:
+                        pts_t = inv_ct.TransformPoints(list(zip(rx.tolist(), ry.tolist())))
+                        px_arr = np.asarray([p[0] for p in pts_t], dtype=np.float64)
+                        py_arr = np.asarray([p[1] for p in pts_t], dtype=np.float64)
+                    except Exception:
+                        continue
+                else:
+                    px_arr, py_arr = rx, ry
+
+                gx, gy = spec["gx"], spec["gy"]
+                w_env = max(spec["xmax"] - spec["xmin"], 1e-9)
+                h_env = max(spec["ymax"] - spec["ymin"], 1e-9)
+                u_idx = np.clip(np.floor(gx * (px_arr - spec["xmin"]) / w_env).astype(np.int32), 0, gx - 1)
+                v_idx = np.clip(np.floor(gy * (py_arr - spec["ymin"]) / h_env).astype(np.int32), 0, gy - 1)
+                c_ids = v_idx * gx + u_idx
+
+                counts = np.bincount(c_ids, minlength=spec["n_cells"])
+                sums = np.bincount(c_ids, weights=vals_v, minlength=spec["n_cells"])
+                for cid in range(spec["n_cells"]):
+                    if counts[cid] > 0:
+                        cell_vec = by_unit[uid].setdefault(cid, [None] * n_dates)
+                        cell_vec[d_i] = float(sums[cid] / counts[cid])
+        finally:
+            ds = None
+
+    return {
+        "by_unit": by_unit,
+        "n_rasters_matched": n_rasters_matched,
+        "index_name": str(index_name or ""),
+    }
+
+
+def build_temporal_difference_raster(raster_first_path, raster_last_path, out_tif_path, ref_vlayer=None):
+    """Gera o mapa raster de Diferença Temporal (Δ = Data Final − Data Inicial) alinhado
+    sobre a mesma grade, salvando GeoTIFF Float32 tiled/LZW e calculando % de área em
+    Ganho, Estável e Queda (com limites simétricos [-lim, +lim] centrados em zero)."""
+    if not raster_first_path or not raster_last_path:
+        return None
+    if not os.path.isfile(raster_first_path) or not os.path.isfile(raster_last_path):
+        return None
+
+    ds_first = _gdal_open_safe(raster_first_path)
+    ds_last = _gdal_open_safe(raster_last_path)
+    if ds_first is None or ds_last is None:
+        ds_first = None
+        ds_last = None
+        return None
+
+    v_f = f"/vsimem/gemap_diff_f_{os.getpid()}_{id(out_tif_path)}.tif"
+    v_l = f"/vsimem/gemap_diff_l_{os.getpid()}_{id(out_tif_path)}.tif"
+    try:
+        proj_wkt = ds_last.GetProjection() or ds_first.GetProjection()
+        gt_l = ds_last.GetGeoTransform()
+        gt_f = ds_first.GetGeoTransform()
+        if not gt_l or not gt_f:
+            return None
+
+        l_xmin = gt_l[0]
+        l_ymax = gt_l[3]
+        l_xmax = gt_l[0] + ds_last.RasterXSize * gt_l[1]
+        l_ymin = gt_l[3] + ds_last.RasterYSize * gt_l[5]
+        l_xmin, l_xmax = min(l_xmin, l_xmax), max(l_xmin, l_xmax)
+        l_ymin, l_ymax = min(l_ymin, l_ymax), max(l_ymin, l_ymax)
+
+        t_xmin, t_ymin, t_xmax, t_ymax = l_xmin, l_ymin, l_xmax, l_ymax
+        poly_union = None
+        ras_srs = _ogr_srs_from_wkt_traditional(proj_wkt) if proj_wkt else None
+
+        if ref_vlayer is not None and hasattr(ref_vlayer, "isValid") and ref_vlayer.isValid():
+            try:
+                p_srs = _ogr_srs_from_wkt_traditional(ref_vlayer.crs().toWkt()) if ref_vlayer.crs().isValid() else ras_srs
+                need_xf = bool(p_srs is not None and ras_srs is not None and not p_srs.IsSame(ras_srs))
+                ct = osr.CoordinateTransformation(p_srs, ras_srs) if need_xf else None
+                u_geom = None
+                for ft in ref_vlayer.getFeatures():
+                    if not ft.hasGeometry() or ft.geometry().isEmpty():
+                        continue
+                    og = ogr.CreateGeometryFromWkb(bytes(ft.geometry().asWkb()))
+                    if og is None or og.IsEmpty():
+                        continue
+                    if ct is not None:
+                        og.Transform(ct)
+                    u_geom = og if u_geom is None else u_geom.Union(og)
+                if u_geom is not None and not u_geom.IsEmpty():
+                    poly_union = u_geom
+                    ex0, ex1, ey0, ey1 = u_geom.GetEnvelope()
+                    mx = max((ex1 - ex0) * 0.08, abs(gt_l[1]) * 2.0)
+                    my = max((ey1 - ey0) * 0.08, abs(gt_l[5]) * 2.0)
+                    cand_x0 = max(l_xmin, ex0 - mx)
+                    cand_x1 = min(l_xmax, ex1 + mx)
+                    cand_y0 = max(l_ymin, ey0 - my)
+                    cand_y1 = min(l_ymax, ey1 + my)
+                    if cand_x1 > cand_x0 and cand_y1 > cand_y0:
+                        t_xmin, t_ymin, t_xmax, t_ymax = cand_x0, cand_y0, cand_x1, cand_y1
+            except Exception:
+                poly_union = None
+
+        px_x = abs(gt_l[1])
+        px_y = abs(gt_l[5])
+        est_w = max(1, int(round((t_xmax - t_xmin) / max(px_x, 1e-9))))
+        est_h = max(1, int(round((t_ymax - t_ymin) / max(px_y, 1e-9))))
+        max_side = 3072
+        if max(est_w, est_h) > max_side:
+            sc = max(est_w, est_h) / float(max_side)
+            px_x *= sc
+            px_y *= sc
+            est_w = max(1, int(round((t_xmax - t_xmin) / px_x)))
+            est_h = max(1, int(round((t_ymax - t_ymin) / px_y)))
+
+        warp_opts = {
+            "format": "GTiff",
+            "outputBounds": (t_xmin, t_ymin, t_xmax, t_ymax),
+            "width": est_w,
+            "height": est_h,
+            "outputType": gdal.GDT_Float32,
+            "resampleAlg": gdal.GRA_Bilinear,
+            "dstNodata": -9999.0,
+        }
+        if proj_wkt:
+            warp_opts["dstSRS"] = proj_wkt
+
+        w_l = gdal.Warp(v_l, ds_last, **warp_opts)
+        w_f = gdal.Warp(v_f, ds_first, **warp_opts)
+        if w_l is None or w_f is None:
+            return None
+
+        arr_l = w_l.GetRasterBand(1).ReadAsArray().astype(np.float32)
+        arr_f = w_f.GetRasterBand(1).ReadAsArray().astype(np.float32)
+        valid = (
+            np.isfinite(arr_l)
+            & np.isfinite(arr_f)
+            & (arr_l > -9000.0)
+            & (arr_f > -9000.0)
+        )
+        if not np.any(valid):
+            return None
+
+        diff = np.full(arr_l.shape, -9999.0, dtype=np.float32)
+        diff[valid] = arr_l[valid] - arr_f[valid]
+
+        os.makedirs(os.path.dirname(os.path.abspath(out_tif_path)), exist_ok=True)
+        out_ds = create_optimized_geotiff(
+            out_tif_path,
+            w_l.RasterXSize,
+            w_l.RasterYSize,
+            bands=1,
+            gdal_dtype=gdal.GDT_Float32,
+            ref_ds=w_l,
+            nodata=-9999.0,
+        )
+        out_ds.GetRasterBand(1).WriteArray(diff)
+        out_ds.FlushCache()
+        out_gt = out_ds.GetGeoTransform()
+        out_ds = None
+
+        # Estatísticas de Ganho / Estável / Queda (priorizando pixels dentro dos talhões)
+        stat_mask = valid
+        if poly_union is not None:
+            try:
+                pm = _rasterize_ogr_geom_mask(poly_union, out_gt, w_l.RasterXSize, w_l.RasterYSize, ras_srs)
+                if np.any(valid & (pm == 1)):
+                    stat_mask = valid & (pm == 1)
+            except Exception:
+                pass
+
+        d_vals = diff[stat_mask].astype(np.float64)
+        f_vals = arr_f[stat_mask].astype(np.float64)
+        sd_ref = float(np.std(f_vals)) if f_vals.size > 1 else 0.0
+        sd_del = float(np.std(d_vals)) if d_vals.size > 1 else 0.0
+        tau = max(0.01, 0.25 * (sd_ref if sd_ref > 1e-6 else sd_del))
+
+        n_tot = float(d_vals.size)
+        pct_gain = float(np.sum(d_vals > tau) / n_tot * 100.0)
+        pct_loss = float(np.sum(d_vals < -tau) / n_tot * 100.0)
+        pct_stable = max(0.0, 100.0 - pct_gain - pct_loss)
+
+        p02, p98 = np.percentile(d_vals, [2, 98])
+        lim = max(abs(float(p02)), abs(float(p98)), 1e-3)
+        w_l = None
+        w_f = None
+        return {
+            "tif_path": out_tif_path,
+            "n_valid_pixels": int(d_vals.size),
+            "mean_delta": float(np.mean(d_vals)),
+            "median_delta": float(np.median(d_vals)),
+            "sd_delta": sd_del,
+            "p02": float(p02),
+            "p98": float(p98),
+            "tau_stable": float(tau),
+            "pct_gain": round(pct_gain, 2),
+            "pct_stable": round(pct_stable, 2),
+            "pct_loss": round(pct_loss, 2),
+            "vmin": float(-lim),
+            "vmax": float(lim),
+        }
+    finally:
+        ds_first = None
+        ds_last = None
+        for vp in (v_f, v_l):
+            try:
+                gdal.Unlink(vp)
+            except Exception:
+                pass

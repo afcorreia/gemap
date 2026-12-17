@@ -4,6 +4,59 @@ Todas as mudanças relevantes deste complemento são registradas neste arquivo, 
 
 ---
 
+## [0.50.0] — 2026-12-17
+
+### Adicionado
+- **Tratamentos Quantitativos (Doses + Unidades) na Etapa 1 (`01A`, `01B`, `01C` e Editor Interativo `1D`)** (`core/vector_ops.py`, `processing/algorithms.py`, `gui/plot_layout_editor_dialog.py`):
+  - Suporte nativo à natureza dos tratamentos (**Qualitativo** vs. **Quantitativo**) com 18 unidades agronômicas pré-configuradas (`DOSE_UNIT_PRESETS`: `kg/ha`, `L/ha`, `t/ha`, `g/L`, `mL/ha`, `mL/L`, `g/planta`, `mg/L`, `dias`, `horas`, `DAS`, `DAE`, `DAP`, `mm`, `%`, `plantas/m`, `sementes/m`) e entrada personalizada livre.
+  - Gravação retrocompatível das colunas vetoriais `Trat_Tipo`, `Dose_Val` (`Double`), `Dose_Unid` (e `FatorA_Tipo`/`FatorA_Val`/`FatorA_Unid`, `FatorB_Tipo`/`FatorB_Val`/`FatorB_Unid` em Fatorial Duplo e Split-Plot), substituindo `T1, T2...` por rótulos agronômicos limpos (ex.: `0 kg/ha`, `50 kg/ha`, `100 kg/ha`) sem prefixo `"T"` duplicado nos mapas.
+  - Autodetecção inteligente (`infer_treatment_nature_from_layer` / `extract_numeric_dose`) capaz de identificar doses e unidades inclusive em camadas legadas.
+- **Motor Nativo de Regressão Polinomial (1º, 2º e 3º Graus) para Experimentos Quantitativos (`3C` / `03B`)** (`core/stats_ops.py`, `core/assumption_alerts.py`, `core/chart_engine.py`, `core/cartographic_layout.py`, `core/exporters.py`, `gui/stats_execution_dialog.py`, `gui/report_dialog.py`):
+  - Decomposição sequencial/ortogonal exata da Soma de Quadrados de Tratamentos (`SQ_Trat`) em 1º grau (Linear), 2º grau (Quadrático), 3º grau (Cúbico) e **Desvio da Regressão (Lack of Fit)** testados contra `QM_Erro`/`GL_Erro` da ANOVA (suportando doses igualmente ou desigualmente espaçadas, balanceadas ou desbalanceadas).
+  - Cálculo de $R^2$ (`SQ_Reg / SQ_Trat`), $R^2_{\text{aj}}$, $R^2_{\text{total}}$, `RMSE`, equações formatadas em pt-BR (`equation_pt`) e inglês (`equation_en`), **Dose Ótima ($x^*$, $\hat{y}^*$, Máximo/Mínimo)** com verificação de faixa testada (`in_range`) e seleção automática do melhor grau significativo.
+  - Integração completa em **DIC**, **DBC**, **Quadrado Latino (`DQL`)**, **Fatorial Duplo (`A × B`)** e **Parcelas Subdivididas (`Split-Plot` com Erro A, Erro B e Satterthwaite 1946)** — cobrindo efeitos principais (`main_A`, `main_B`) e desdobramento quantitativo de interação (`A_within_B`, `B_within_A`).
+  - Novos alertas automáticos em `core/assumption_alerts.py`: `LACK_OF_FIT`, `LOW_DOSE_LEVELS`, `EXTRAPOLATED_OPTIMUM`, `NON_SIGNIFICANT_REG` e `LOW_R2`.
+  - Novos gráficos científicos 300 DPI (`render_polynomial_regression_chart` e `render_factorial_regression_chart`, 100% `Figure` + `FigureCanvasAgg`, vírgula decimal pt-BR) com dispersão de observações, médias ± DP, curva ajustada, marcador de Dose Ótima $x^*$ e selo `⚠ Atenção:`.
+  - Renderização vetorial nativa no PDF Cartográfico (`cartographic_layout.py`): cartão destacado da **Equação Ajustada + Dose Ótima**, **Quadro de Desdobramento Polinomial** (com `⚠` em Desvio significativo), **Médias Observadas vs. Preditas** e **Tabela Resumo de Equações por Nível** em Fatorial/Split-Plot.
+  - Exportação opcional `.R` (`ExpDes.pt`) atualizada com `quali = FALSE` / `quali = c(a_quali, b_quali)` e colunas numéricas `Dose`/`Dose_A`/`Dose_B` em ponto decimal; exportação opcional `.xlsx` com abas `Regressao_Polinomial` e `Desdobr_Quantitativo` em ponto decimal intacto.
+- **Documentação Completa e Tutorial Agisoft Metashape (`docs/exemplos/caso_01_agisoft_metashape.md`)**: guia passo a passo partindo da exportação de ortomosaicos no **Agisoft Metashape** até a análise de Regressão Polinomial de doses, Zonas ML e Prancha Cartográfica 300 DPI.
+
+---
+
+## [0.42.1] — 2026-12-15
+
+### Adicionado
+- **Formatação Decimal Brasileira (`pt-BR`) Exclusiva na Camada de Apresentação (`core/locale_br.py`)**: aplicação padronizada de vírgula decimal (`fmt_br`, `fmt_p_br`, `localize_decimal_text`) em todos os textos, tabelas, p-valores (`p < 0,001`), CV%, DMS, QA e rampa de legenda do **PDF Cartográfico**, relatórios **HTML/PDF** (`pdf_exporter.py`), gráficos 300 DPI (`chart_engine.py`) e visualizadores GUI (`report_dialog.py`, `field_report_dialog.py`), mantendo **ponto decimal 100% intacto** em `.csv`, `.xlsx`, `.gpkg`, `.json` e `.R` (preservando versões, DOIs e nomes de arquivos).
+- **Quadro Explicativo de Rótulos na Prancha Cartográfica (`Página 1`)**: painel lateral direito rebalanceado em 6 blocos sem sobreposição com inclusão do quadro **`COMO LER OS RÓTULOS NO MAPA`** explicando `ID (Média)`, classes `Baixo (< Média − k·DP)`, `Médio (Média ± k·DP)` e `Alto (> Média + k·DP)` utilizando o valor real de `k` (`k_std`) do estudo e `Solo (%)` pela máscara de Otsu.
+- **Sistema de Alertas Visuais de Pressupostos e Parâmetros (`core/assumption_alerts.py`)**: diagnóstico automático gravado em `res["assumption_alerts"]` e exibido como quadros destacados vermelho/âmbar/azul (`⚠ Atenção: ...`), indicadores `⚠` nas tabelas e rodapé dos gráficos para violações de normalidade (Shapiro-Wilk), homogeneidade (Levene/Bartlett), $n$ amostral reduzido, desbalanceamento, variância residual nula, CV elevado/inválido, sub-blocos intra-talhão (`N = 1`) e séries com `< 3` datas.
+
+---
+
+## [0.42.0] — 2026-12-14
+
+### Adicionado
+- **Motor de Machine Learning Espacial Nativo (`core/ml_ops.py`) em NumPy/SciPy Puro (sem dependências externas)**:
+  - **Zonas de Manejo (`03C`):** agrupamento **K-Means++** com seleção automática de $k \in [2..5]$ pelo coeficiente de **Silhouette**, redução/diagnóstico via **PCA (SVD)** e exportação de GeoTIFF/polígonos `Zonas_ML_<INDICE>_<DATA>`.
+  - **Autocorrelação Espacial e Manchas (`03C`):** **Índice de Moran Global** ($I$, $z$, $p$) e estatística local **Getis-Ord $G_i^*$** (Coldspots/Hotspots 95% e 99%, LISA) com saída `Manchas_GiStar_<INDICE>_<DATA>`.
+  - **Manchas Persistentes Espaço-Temporais (`03D`):** classificação multitemporal de pixels/talhões em 6 classes (Baixo Persistente / Mancha Crônica, Queda/Degradação, Alta Instabilidade, Estável, Ganho Progressivo e Alto Persistente) + agrupamento de trajetórias temporais (`Manchas_Persistentes_<INDICE>_<D1>_a_<D2>`).
+- **Estatística Avançada de Talhões (`03C`)**: subamostragem em **sub-blocos espaciais intra-talhão** viabilizando testes inferenciais, boxplots e IUD mesmo com `N = 1` polígono/talhão; tamanhos de efeito ($\varepsilon^2$, Cliff's $\delta$, Hedges' $g$, $V$ de Cramér) e **gráfico composto 2×2 em 300 DPI**.
+- **Fonte do Raster, Análise de Qualidade da Imagem (QA) e Datas `DD/MM/AAAA`**: propagação de `raster_source` e `qa_summary` da Etapa 2 para a Prancha Cartográfica (Pág. 1) e Laudo Técnico (Pág. 2), com inspeção sob demanda em memória quando o manifesto prévio não existe; padronização integral de datas exibidas em `DD/MM/AAAA` (`DD/MM/AAAA a DD/MM/AAAA` em séries temporais).
+
+### Alterado / Corrigido
+- **Padronização `<INDICE>_<DATA>` e Pareamento Exato Vetor↔Raster**: adoção de `TempC_`, `CWSI_`, `Delta_` e pareamento por fronteira exata de token (eliminando colisões `NDVI`/`GNDVI`, `EXG`/`EXGR`, `SAVI`/`OSAVI`), remoção de saídas genéricas duplicadas (`createByDefault=False` em `OUTPUT_SHAPE`/`OUTPUT_XLSX`), contorno vetorial transparente automático sobre rasters e proteção contra mutação do nome original das camadas na legenda do `QgsPrintLayout`.
+
+---
+
+## [0.41.0] — 2026-12-09
+
+### Adicionado
+- **Modo Talhões Comerciais como Padrão em Todo o Complemento** (`core/vector_ops.py`, `processing/algorithms.py`, `gui/plot_layout_editor_dialog.py`, `gui/main_dialog.py`, `gui/stats_execution_dialog.py`): inferência de camadas sem colunas experimentais (`Tratamento`/`Fator_A`) como `TALHAO` por padrão, `AREA_MODE` padrão em Talhões (`01A`/`01B`/`01C`), `POLY_SUBDIVIDE=False` padrão em `01C`, Editor `1D` abrindo em Talhões (ocultando sorteio experimental nesse modo), e Etapa 3 priorizando **3A. Análise de Talhões → 3B. Séries Temporais → 3C. Parcelas Experimentais** mantendo integralmente todos os delineamentos experimentais.
+- **Seleção Guiada por Índice e Camadas em Séries Temporais (`3B` / `03D`)** (`core/layer_group_ops.py`, `gui/stats_execution_dialog.py`, `processing/algorithms.py`): substituição do seletor rígido de pasta única por escolha explícita do **Índice analisado** + **tabela multi-seleção das camadas geradas pelo complemento** no QGIS (com adição de `.gpkg`/`.shp` de outros voos, coluna **Data `DD/MM/AA` editável** via `@DDMMAA`, pareamento automático do raster `.tif` correspondente na árvore do projeto ou em `../Rasters/` e seletor automático de identificador do talhão).
+- **Comparação Estatística Intra-Talhão para o Mesmo Talhão (`2+` datas) e Mapa `Δ Índice`** (`core/raster_ops.py`, `core/stats_ops.py`, `core/workflow_specs.py`): extração de **malha espacial pareada fixa intra-talhão** (Teste *t* pareado, Wilcoxon, Friedman + Holm e correlação de estabilidade espacial *r* mesmo para `N = 1` talhão, além de *p* intra-talhão por unidade quando `N >= 2`), *fallback* automático por **Teste Qui-Quadrado ($\chi^2$) de Transição de Zonas** quando somente vetores estão disponíveis, e geração de GeoTIFF Float32 *tiled* LZW **`Delta_<ÍNDICE>_<D1>_a_<D2>.tif`** com rampa divergente simétrica centrada em zero, resumo `% Ganho / % Estável / % Queda` e ficha técnica `Δ <ÍNDICE>` na Prancha Cartográfica.
+- **Gráfico Temporal Duplo 300 DPI** (`core/chart_engine.py`, `gui/field_report_dialog.py`, `core/cartographic_layout.py`): painel combinado com **(a)** linha temporal sobre eixo X proporcional aos dias reais decorridos + faixa sombreada `P10–P90` + letras estatísticas e **(b)** barras empilhadas 100% da evolução das zonas `% Baixo / % Médio / % Alto` (mantendo curvas por Tratamento + Ranking `AACVV` no Modo Experimental).
+
+---
+
 ## [0.40.0] — 2026-12-09
 
 ### Adicionado

@@ -12,6 +12,7 @@ from .band_stacker import (
     discover_bands_in_source,
     transform_bbox_traditional,
 )
+from .raster_ops import format_date_ddmmaaaa
 
 try:
     from qgis.core import QgsRasterLayer, QgsVectorLayer
@@ -38,6 +39,21 @@ _PRESET_REQUIRED_BANDS = {
     2: (4, 3, 2, 8, 9),
     3: (3, 2, 1, 7, 5),
     4: (1, 2, 3, 0, 0),
+}
+
+SENSOR_PRESET_LABELS_PT = {
+    0: "VANT / Drone RGB (WebODM)",
+    1: "VANT Multiespectral (RGN / MS)",
+    2: "Satélite Sentinel-2 L2A (BOA 10000)",
+    3: "VANT Multiespectral (Metashape 8 Bandas)",
+    4: "Sensor Multibanda Customizado",
+}
+
+_QA_STATUS_LABELS_PT = {
+    "ok": "Aprovada (Pré-Voo OK)",
+    "warn": "Aprovada com Alertas",
+    "error": "Bloqueio Crítico",
+    "info": "Inspeção Parcial",
 }
 
 
@@ -190,6 +206,10 @@ def inspect_inputs(
         "discovered_bands": [],
         "has_scl": False,
         "is_sentinel2": False,
+        "width_px": 0,
+        "height_px": 0,
+        "source_name": "",
+        "source_path": "",
     }
     auto_adj = {
         "boa_offset": 0.0,
@@ -224,6 +244,9 @@ def inspect_inputs(
     scl_path = None
 
     if eff_mode == "bands_folder":
+        src_clean_p = str(raster_source or "").strip()
+        metrics["source_path"] = src_clean_p
+        metrics["source_name"] = os.path.basename(os.path.normpath(src_clean_p)) if src_clean_p else ""
         discovered = discover_bands_in_source(raster_source)
         bands_d = discovered.get("bands", {})
         found_keys = [k for k in ("R", "G", "B", "NIR", "RE") if bands_d.get(k)]
@@ -279,6 +302,9 @@ def inspect_inputs(
             inspect_path = raster_source.dataProvider().dataSourceUri().split("|")[0]
         else:
             inspect_path = str(raster_source).split("|")[0]
+        src_clean_p = str(inspect_path or "").strip()
+        metrics["source_path"] = src_clean_p
+        metrics["source_name"] = os.path.basename(os.path.normpath(src_clean_p)) if src_clean_p else ""
 
     ds = _gdal_open_safe(inspect_path)
     if ds is None:
@@ -298,6 +324,8 @@ def inspect_inputs(
 
     try:
         cols, rows = ds.RasterXSize, ds.RasterYSize
+        metrics["width_px"] = int(cols)
+        metrics["height_px"] = int(rows)
         nbands = ds.RasterCount
         wkt = ds.GetProjection() or ""
         gt = ds.GetGeoTransform()
@@ -598,6 +626,130 @@ def inspect_inputs(
     }
 
 
+def build_qa_summary_dict(
+    qa_rep,
+    input_mode="",
+    sensor_preset="",
+    source_path="",
+    derived_raster_path="",
+    scl_applied=False,
+):
+    """Consolida o diagnóstico de inspect_inputs() em (raster_source, qa_summary_enriched)
+    para gravação no ReportBundle JSON e exibição na Prancha Cartográfica / Relatório."""
+    rep = qa_rep if isinstance(qa_rep, dict) else {}
+    metrics = dict(rep.get("metrics") or {})
+    adj = dict(rep.get("auto_adjustments") or {})
+    issues = list(rep.get("issues") or [])
+    status = str(rep.get("status") or "info").strip().lower()
+    if status not in _QA_STATUS_LABELS_PT:
+        status = "info"
+
+    sp_int = None
+    sp_custom_label = ""
+    if isinstance(sensor_preset, bool):
+        sp_int = None
+    elif isinstance(sensor_preset, int):
+        sp_int = sensor_preset
+    elif isinstance(sensor_preset, str) and sensor_preset.strip():
+        sp_txt = sensor_preset.strip()
+        if sp_txt.isdigit():
+            sp_int = int(sp_txt)
+        else:
+            sp_custom_label = sp_txt
+
+    mode_low = str(input_mode or "").strip().lower()
+    src_p = str(source_path or metrics.get("source_path") or "").strip()
+    src_nm = (
+        os.path.basename(os.path.normpath(src_p))
+        if src_p
+        else str(metrics.get("source_name") or "").strip()
+    )
+    der_p = str(derived_raster_path or "").strip()
+    der_nm = os.path.basename(os.path.normpath(der_p)) if der_p else ""
+
+    gsd_x = metrics.get("gsd_x_m")
+    try:
+        gsd_f = float(gsd_x) if gsd_x is not None else None
+    except Exception:
+        gsd_f = None
+
+    is_s2 = bool(metrics.get("is_sentinel2") or sp_int == 2)
+    if is_s2 or (gsd_f is not None and gsd_f >= 3.0):
+        platform_hint = "Orbital / Satélite"
+    elif gsd_f is not None and gsd_f < 0.50:
+        platform_hint = "VANT / Drone"
+    elif gsd_f is not None:
+        platform_hint = "Aéreo / Orbital"
+    else:
+        platform_hint = "Indefinido"
+
+    if sp_custom_label:
+        sensor_label = sp_custom_label
+    elif mode_low == "thermal":
+        sensor_label = "VANT Termal DJI Radiométrico"
+    elif mode_low == "precomputed_index":
+        sensor_label = "Raster Analítico Pré-Processado (02D)"
+    elif is_s2:
+        sensor_label = SENSOR_PRESET_LABELS_PT[2]
+    elif sp_int in SENSOR_PRESET_LABELS_PT:
+        sensor_label = SENSOR_PRESET_LABELS_PT[sp_int]
+    elif mode_low == "bands_folder":
+        sensor_label = "Bandas Separadas Multiespectrais"
+    else:
+        sensor_label = (
+            f"Raster Analítico — {platform_hint} (Inspeção Direta)"
+            if platform_hint != "Indefinido"
+            else "Raster Analítico (Inspeção Direta)"
+        )
+
+    origin = (
+        "extracao"
+        if mode_low in ("multiband", "bands_folder", "thermal", "precomputed_index")
+        else "inspecao_direta"
+    )
+
+    raster_source = {
+        "sensor_label": sensor_label,
+        "sensor_preset": sp_int,
+        "input_mode": mode_low,
+        "source_name": src_nm,
+        "source_path": src_p,
+        "derived_raster_name": der_nm,
+        "crs_authid": str(metrics.get("crs_authid") or "N/D"),
+        "bands_used": list(metrics.get("discovered_bands") or []),
+        "band_count": int(metrics.get("band_count") or 0),
+        "platform_hint": platform_hint,
+        "origin": origin,
+    }
+
+    err_cnt = sum(1 for it in issues if it.get("level") == "error")
+    warn_cnt = sum(1 for it in issues if it.get("level") == "warn")
+    info_cnt = sum(1 for it in issues if it.get("level") == "info")
+    warnings_list = [
+        f"[{it.get('category', 'QA')}] {it.get('message', '')}".strip()
+        for it in issues
+        if it.get("level") in ("warn", "error") and str(it.get("message") or "").strip()
+    ][:6]
+    info_notes = [
+        f"[{it.get('category', 'QA')}] {it.get('message', '')}".strip()
+        for it in issues
+        if it.get("level") == "info" and str(it.get("message") or "").strip()
+    ][:4]
+
+    qa_enriched = dict(metrics)
+    qa_enriched.update({
+        "status": status,
+        "status_label": _QA_STATUS_LABELS_PT.get(status, "Inspeção Parcial"),
+        "summary_line": str(rep.get("summary_line") or ""),
+        "boa_offset": float(adj.get("boa_offset") or 0.0),
+        "scl_applied": bool(scl_applied and metrics.get("has_scl")),
+        "warnings": warnings_list,
+        "info_notes": info_notes,
+        "issues_count": {"error": err_cnt, "warn": warn_cnt, "info": info_cnt},
+    })
+    return raster_source, qa_enriched
+
+
 def format_inspection_html(report):
     """Formata o relatório do Inspetor Pré-Voo em HTML legível para exibição em diálogo Qt."""
     if not report:
@@ -623,7 +775,7 @@ def format_inspection_html(report):
         rows.append(("Offset Sentinel-2 (BOA)", f"{int(adj['boa_offset'])} DN (compensação automática)"))
     if adj.get("detected_date_ddmmaa"):
         d6 = adj["detected_date_ddmmaa"]
-        rows.append(("Data Extraída", f"{d6[:2]}/{d6[2:4]}/{d6[4:6]}"))
+        rows.append(("Data Extraída", format_date_ddmmaaaa(d6)))
 
     tbl_rows = "".join(
         f"<tr><td style='padding:4px 8px; font-weight:bold; color:#373A68; border:1px solid #CFD8DC;'>{_esc(k)}</td>"

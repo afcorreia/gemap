@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+"""Painel interativo de Relatórios de Talhões Comerciais e Séries Temporais — GEMAP SR1 v0.50.0."""
 import os
 from qgis.PyQt.QtCore import Qt, QUrl
 from qgis.PyQt.QtWidgets import (
@@ -19,12 +20,15 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 from qgis.PyQt.QtGui import QColor, QDesktopServices, QPixmap
+from ..core.assumption_alerts import alerts_to_html, build_assumption_alerts
 from ..core.cartographic_layout import (
     export_bundle_to_cartographic_pdf,
     open_bundle_in_qgis_composer,
 )
+from ..core.locale_br import fmt_br, fmt_p_br, localize_decimal_text
 from ..core.pdf_exporter import PdfReportMetadataDialog
 from ..core.qt_compat import exec_dialog
+from ..core.raster_ops import format_date_display_pt
 from ..core.report_bundle import (
     build_clean_report_stem,
     create_report_bundle,
@@ -115,6 +119,78 @@ class RelatorioTalhoesDialog(QDialog):
         tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         return tbl
 
+    def _build_bundle_meta_header_line(self):
+        bundle = self.report_bundle if isinstance(self.report_bundle, dict) else {}
+        prov = bundle.get("provenance") if isinstance(bundle.get("provenance"), dict) else {}
+        rs = prov.get("raster_source") if isinstance(prov.get("raster_source"), dict) else {}
+        qa = prov.get("qa_summary") if isinstance(prov.get("qa_summary"), dict) else {}
+        parts = []
+        dt_disp = str(bundle.get("date_display") or format_date_display_pt(bundle.get("date_tag", "")) or "").strip()
+        if dt_disp:
+            parts.append(f"Data: {dt_disp}")
+        sensor_lbl = str(rs.get("sensor_label") or "").strip()
+        src_nm = str(rs.get("source_name") or rs.get("derived_raster_name") or "").strip()
+        if sensor_lbl and src_nm:
+            parts.append(f"Fonte Raster: {sensor_lbl} ({src_nm})")
+        elif sensor_lbl or src_nm:
+            parts.append(f"Fonte Raster: {sensor_lbl or src_nm}")
+        qa_lbl = str(qa.get("status_label") or "").strip()
+        gsd = qa.get("gsd_x_m")
+        if qa_lbl or gsd is not None:
+            gsd_txt = ""
+            if gsd is not None:
+                try:
+                    gv = float(gsd)
+                    gsd_txt = f" ({fmt_br(gv * 100.0, 1)} cm/px)" if gv < 1.0 else f" ({fmt_br(gv, 1)} m/px)"
+                except Exception:
+                    gsd_txt = ""
+            parts.append(f"QA: {qa_lbl or 'OK'}{gsd_txt}")
+        return "  |  ".join(parts)
+
+    @staticmethod
+    def _collect_mode_alerts(results_list, default_kind=""):
+        all_al = []
+        seen = set()
+        for r in (results_list or []):
+            if not isinstance(r, dict):
+                continue
+            r_al = r.get("assumption_alerts")
+            if not isinstance(r_al, list):
+                r_al = build_assumption_alerts(r, kind=default_kind)
+            prefix = str(r.get("field_label") or r.get("variable") or "").strip()
+            for a_it in r_al:
+                key = (str(a_it.get("code", "")), str(a_it.get("scope", "")), prefix)
+                if key in seen:
+                    continue
+                seen.add(key)
+                ac = dict(a_it)
+                if prefix and prefix not in ac.get("text", ""):
+                    ac["text"] = f"[{prefix}] {ac['text']}"
+                all_al.append(ac)
+        return all_al
+
+    @staticmethod
+    def _format_ml_hotspot_banner(results_list):
+        parts = []
+        for r in (results_list or []):
+            ml = r.get("ml_summary") if isinstance(r.get("ml_summary"), dict) else None
+            hs = r.get("hotspot_summary") if isinstance(r.get("hotspot_summary"), dict) else None
+            if ml and ml.get("k_selected"):
+                parts.append(
+                    f"Zonas ML (K-Means++): k = {ml.get('k_selected')} | "
+                    f"Silhouette = {fmt_br(ml.get('silhouette', 0.0), 3)} | "
+                    f"R² = {fmt_br(float(ml.get('r2_explained', 0.0)) * 100.0, 1)}%"
+                )
+            if hs and hs.get("n_valid"):
+                parts.append(
+                    f"Manchas Espaciais (Gi*): Crítica = {fmt_br(hs.get('pct_coldspot_total', 0.0), 1)}% | "
+                    f"Núcleo Alto = {fmt_br(hs.get('pct_hotspot_total', 0.0), 1)}% | "
+                    f"Moran's I = {fmt_br(hs.get('moran_i', 0.0), 2)}"
+                )
+            if parts:
+                break
+        return "   •   ".join(parts)
+
     def _build_ui(self, mode_lbl):
         lay = QVBoxLayout(self)
         hdr = QFrame()
@@ -144,6 +220,12 @@ class RelatorioTalhoesDialog(QDialog):
         t2.setStyleSheet("color: #E8EAF6; font-size: 8.6pt; border: none;")
         tbox.addWidget(t1)
         tbox.addWidget(t2)
+        meta_info_line = self._build_bundle_meta_header_line()
+        if meta_info_line:
+            t3 = QLabel(meta_info_line)
+            t3.setWordWrap(True)
+            t3.setStyleSheet("color: #FFF9C4; font-size: 8.3pt; font-weight: bold; border: none;")
+            tbox.addWidget(t3)
         hlay.addLayout(tbox, 1)
         lay.addWidget(hdr)
 
@@ -153,16 +235,16 @@ class RelatorioTalhoesDialog(QDialog):
 
         self._item_checks = []
         if self.mode_code == 0:
-            lbl_a = QLabel("Resultado Individual por Talhão (Descritiva, Normalidade, Zonas Internas e Tendência Espacial):")
+            lbl_a = QLabel("Resultado Individual por Talhão (Descritiva, Normalidade, Zonas Internas, Gradiente e Moran's I):")
             lbl_a.setStyleSheet("font-weight: bold;")
             t1_lay.addWidget(lbl_a)
 
             tbl = self._make_readonly_table(
                 len(self.results_list),
-                13,
+                14,
                 [
                     "PDF", "Talhão", "Variável", "N", "Média", "Mediana", "DP", "CV (%)", "IQR",
-                    "IUD (%)", "Shapiro p", "Zonas (B / M / A %)", "Corr. Espacial (X / Y)",
+                    "IUD (%)", "Shapiro p", "Zonas (B / M / A %)", "Corr. Espacial (X / Y)", "Moran's I",
                 ],
             )
             for ri, r in enumerate(self.results_list):
@@ -170,39 +252,73 @@ class RelatorioTalhoesDialog(QDialog):
                 chk.setChecked(True)
                 self._item_checks.append((chk, r))
                 tbl.setCellWidget(ri, 0, chk)
-                zones_s = f"{r.get('pct_baixo', 0.0):.1f}% / {r.get('pct_medio', 0.0):.1f}% / {r.get('pct_alto', 0.0):.1f}%".replace(".", ",")
-                corr_s = f"rX={r.get('r_x', 0.0):.2f} | rY={r.get('r_y', 0.0):.2f}".replace(".", ",")
+                zones_s = f"{fmt_br(r.get('pct_baixo', 0.0), 1)}% / {fmt_br(r.get('pct_medio', 0.0), 1)}% / {fmt_br(r.get('pct_alto', 0.0), 1)}%"
+                corr_s = f"rX={fmt_br(r.get('r_x', 0.0), 2)} | rY={fmt_br(r.get('r_y', 0.0), 2)}"
+                mi = r.get("moran_i")
+                mp = r.get("moran_p")
+                mp_txt = fmt_p_br(mp) if mp is not None else ""
+                mp_clause = (f"p {mp_txt}" if mp_txt.startswith("<") else f"p = {mp_txt}") if mp_txt else ""
+                moran_s = (
+                    f"{fmt_br(mi, 2)} ({mp_clause})"
+                    if (mi is not None and mp_clause)
+                    else (fmt_br(mi, 2) if mi is not None else "-")
+                )
+                n_sp = int(r.get("n_spatial_cells") or 0)
+                n_disp = f"{r['N']} ({n_sp} sub.)" if (r.get("N") == 1 and n_sp >= 4) else str(r["N"])
+                sh_p = r.get("shapiro_p", 1.0)
                 vals = [
                     str(r.get("field_label", "Talhão")),
                     str(r["variable"]),
-                    str(r["N"]),
-                    f"{r['mean']:.4f}".replace(".", ","),
-                    f"{r['median']:.4f}".replace(".", ","),
-                    f"{r['sd']:.4f}".replace(".", ","),
-                    f"{r['cv_pct']:.2f}%".replace(".", ","),
-                    f"{r['iqr']:.4f}".replace(".", ","),
-                    f"{r['iud_pct']:.1f}%".replace(".", ","),
-                    f"{r['shapiro_p']:.4f}".replace(".", ","),
+                    n_disp,
+                    fmt_br(r["mean"], 4),
+                    fmt_br(r["median"], 4),
+                    fmt_br(r["sd"], 4),
+                    f"{fmt_br(r['cv_pct'], 2)}%",
+                    fmt_br(r["iqr"], 4),
+                    f"{fmt_br(r['iud_pct'], 1)}%",
+                    fmt_p_br(sh_p),
                     zones_s,
                     corr_s,
+                    moran_s,
                 ]
                 for ci, sv in enumerate(vals, start=1):
                     it = QTableWidgetItem(sv)
                     if ci == 1:
                         fb = it.font(); fb.setBold(True); it.setFont(fb)
+                    if ci == 10 and (r.get("N", 0) >= 3 or n_sp >= 3) and float(sh_p) < 0.05:
+                        it.setBackground(QColor("#FFF8E1"))
+                        it.setForeground(QColor("#92400E"))
+                        fb = it.font(); fb.setBold(True); it.setFont(fb)
                     tbl.setItem(ri, ci, it)
             tbl.resizeColumnsToContents()
             t1_lay.addWidget(tbl)
+
+            w_alerts = self._collect_mode_alerts(self.results_list, default_kind="DENTRO_TALHAO")
+            if w_alerts:
+                lbl_wal = QLabel()
+                lbl_wal.setTextFormat(Qt.TextFormat.RichText)
+                lbl_wal.setWordWrap(True)
+                lbl_wal.setText(alerts_to_html(w_alerts[:6]))
+                t1_lay.addWidget(lbl_wal)
+
+            ml_banner = self._format_ml_hotspot_banner(self.results_list)
+            if ml_banner:
+                lbl_ml = QLabel(ml_banner)
+                lbl_ml.setWordWrap(True)
+                lbl_ml.setStyleSheet("font-weight: bold; color: #1A237E; background-color: #E8EAF6; padding: 5px; border-radius: 4px;")
+                t1_lay.addWidget(lbl_ml)
         elif self.mode_code == 2:
-            lbl_ts = QLabel("Resumo Temporal por Variável (Evolução Entre Datas, AACVV e Teste Longitudinal):")
+            lbl_ts = QLabel("Resumo Temporal por Variável (Evolução Entre Datas, Estabilidade Espacial, AACVV e Teste Longitudinal):")
             lbl_ts.setStyleSheet("font-weight: bold;")
             t1_lay.addWidget(lbl_ts)
 
             tbl_ts = self._make_readonly_table(
                 len(self.results_list),
-                8,
-                ["PDF", "Variável", "Datas", "Unidades", "Estatística", "p_valor", "AACVV Média", "Variação Total (%)"],
+                10,
+                ["PDF", "Variável", "Datas", "Base Amostral", "Teste Longitudinal", "Estatística", "p_valor", "r Espacial", "AACVV Média", "Variação (%)"],
             )
+            diff_notes = []
+            pers_found = None
             for ri, r in enumerate(self.results_list):
                 chk = QCheckBox()
                 chk.setChecked(True)
@@ -212,33 +328,169 @@ class RelatorioTalhoesDialog(QDialog):
                 mean_aac = sum(u.get("aacvv", 0.0) for u in um_list) / max(1, len(um_list))
                 mean_dpct = sum(u.get("delta_pct", 0.0) for u in um_list) / max(1, len(um_list))
                 pv = r.get("global_p", 1.0)
+                basis = str(r.get("sampling_basis") or "")
+                n_ps = int(r.get("n_paired_samples") or 0)
+                if basis == "SUBBLOCOS_ESPACIAIS_PAREADOS":
+                    base_s = f"{r.get('n_units', 1)} talhão ({n_ps} sub-blocos)"
+                elif basis == "TRANSICAO_ZONAS_CHI2":
+                    base_s = f"{r.get('n_units', 1)} talhão (Zonas χ²)"
+                else:
+                    base_s = f"{r.get('n_units', 0)} unidade(s)"
+                r_sp = r.get("spatial_r")
+                r_str = fmt_br(r_sp, 2) if r_sp is not None else "-"
+                d_fmt_list = [format_date_display_pt(dl) or str(dl) for dl in (r.get("date_labels") or [])]
+                dpct_sign = "+" if mean_dpct > 0 else ("-" if mean_dpct < 0 else "")
                 vals = [
                     str(r["variable"]),
-                    " -> ".join(r.get("date_labels", [])),
-                    str(r.get("n_units", 0)),
-                    f"{r.get('global_stat', 0.0):.3f}".replace(".", ","),
-                    f"{pv:.4f}".replace(".", ","),
-                    f"{mean_aac:.3f}".replace(".", ","),
-                    f"{mean_dpct:+.2f}%".replace(".", ","),
+                    " -> ".join(d_fmt_list),
+                    base_s,
+                    str(r.get("test_name") or "Longitudinal"),
+                    fmt_br(r.get("global_stat", 0.0), 3),
+                    fmt_p_br(pv),
+                    r_str,
+                    fmt_br(mean_aac, 3),
+                    f"{dpct_sign}{fmt_br(abs(mean_dpct), 2)}%",
                 ]
                 for ci, sv in enumerate(vals, start=1):
                     it = QTableWidgetItem(sv)
-                    if pv < 0.05 and ci in (4, 5):
+                    if pv < 0.05 and ci in (5, 6):
                         it.setBackground(QColor("#E8F5E9"))
                         it.setForeground(QColor("#1B5E20"))
                     tbl_ts.setItem(ri, ci, it)
+                ds_info = r.get("diff_raster_summary")
+                if isinstance(ds_info, dict) and not diff_notes:
+                    diff_notes.append(
+                        f"Mapa Δ Temporal ({r.get('index_name', r['variable'])}): "
+                        f"Ganho = {fmt_br(ds_info.get('pct_gain', 0.0), 1)}%  |  "
+                        f"Estável = {fmt_br(ds_info.get('pct_stable', 0.0), 1)}%  |  "
+                        f"Queda = {fmt_br(ds_info.get('pct_loss', 0.0), 1)}%"
+                    )
+                if pers_found is None and isinstance(r.get("persistence_summary"), dict):
+                    pers_found = r["persistence_summary"]
             tbl_ts.resizeColumnsToContents()
             t1_lay.addWidget(tbl_ts)
+
+            ts_alerts = self._collect_mode_alerts(self.results_list, default_kind="SERIE_TEMPORAL")
+            if ts_alerts:
+                lbl_tsal = QLabel()
+                lbl_tsal.setTextFormat(Qt.TextFormat.RichText)
+                lbl_tsal.setWordWrap(True)
+                lbl_tsal.setText(alerts_to_html(ts_alerts[:6]))
+                t1_lay.addWidget(lbl_tsal)
+
+            if diff_notes:
+                lbl_df = QLabel(diff_notes[0])
+                lbl_df.setStyleSheet("font-weight: bold; color: #1B5E20; background-color: #E8F5E9; padding: 5px; border-radius: 4px;")
+                t1_lay.addWidget(lbl_df)
+
+            if isinstance(pers_found, dict) and pers_found.get("global_summary"):
+                pg = pers_found["global_summary"]
+                lbl_pers_card = QLabel(
+                    f"Manchas Persistentes ({pers_found.get('n_dates', 2)} datas): "
+                    f"Crônica = {fmt_br(pg.get('pct_cronica', 0.0), 1)}% ({fmt_br(pg.get('area_cronica_ha', 0.0), 2)} ha)  |  "
+                    f"Queda = {fmt_br(pg.get('pct_queda', 0.0), 1)}%  |  "
+                    f"Instável = {fmt_br(pg.get('pct_instavel', 0.0), 1)}%  |  "
+                    f"Ganho = {fmt_br(pg.get('pct_ganho', 0.0), 1)}%  |  "
+                    f"Alto Persistente = {fmt_br(pg.get('pct_alto_persistente', 0.0), 1)}%"
+                )
+                lbl_pers_card.setWordWrap(True)
+                lbl_pers_card.setStyleSheet("font-weight: bold; color: #B71C1C; background-color: #FFEBEE; padding: 5px; border-radius: 4px;")
+                t1_lay.addWidget(lbl_pers_card)
+
+                p_units = pers_found.get("by_unit") or {}
+                p_rows = []
+                if p_units:
+                    for uid_p, u_st in sorted(p_units.items(), key=lambda it: float(it[1].get("pct_cronica", 0.0)), reverse=True):
+                        p_rows.append([
+                            str(uid_p),
+                            f"{fmt_br(u_st.get('pct_cronica', 0.0), 1)}%",
+                            f"{fmt_br(u_st.get('pct_queda', 0.0), 1)}%",
+                            f"{fmt_br(u_st.get('pct_instavel', 0.0), 1)}%",
+                            f"{fmt_br(u_st.get('pct_ganho', 0.0), 1)}%",
+                            f"{fmt_br(u_st.get('pct_alto_persistente', 0.0), 1)}%",
+                            fmt_br(u_st.get("area_cronica_ha", 0.0), 3),
+                        ])
+                else:
+                    p_rows.append([
+                        "Área Geral",
+                        f"{fmt_br(pg.get('pct_cronica', 0.0), 1)}%",
+                        f"{fmt_br(pg.get('pct_queda', 0.0), 1)}%",
+                        f"{fmt_br(pg.get('pct_instavel', 0.0), 1)}%",
+                        f"{fmt_br(pg.get('pct_ganho', 0.0), 1)}%",
+                        f"{fmt_br(pg.get('pct_alto_persistente', 0.0), 1)}%",
+                        fmt_br(pg.get("area_cronica_ha", 0.0), 3),
+                    ])
+                lbl_ptbl = QLabel("Manchas Persistentes por Talhão (% da Área e Área Crônica em ha):")
+                lbl_ptbl.setStyleSheet("font-weight: bold; margin-top: 4px;")
+                t1_lay.addWidget(lbl_ptbl)
+                tbl_p = self._make_readonly_table(
+                    len(p_rows),
+                    7,
+                    ["Talhão", "Crônica (%)", "Queda (%)", "Instável (%)", "Ganho (%)", "Alto Persist. (%)", "Área Crônica (ha)"],
+                )
+                for ri, rvals in enumerate(p_rows):
+                    for ci, sv in enumerate(rvals):
+                        it = QTableWidgetItem(sv)
+                        if ci == 1:
+                            it.setForeground(QColor("#B71C1C"))
+                            fb = it.font(); fb.setBold(True); it.setFont(fb)
+                        tbl_p.setItem(ri, ci, it)
+                tbl_p.resizeColumnsToContents()
+                t1_lay.addWidget(tbl_p)
+
+            lbl_evo = QLabel("Evolução Detalhada por Data (Faixa Interna P10–P90, Zonas B/M/A e Agrupamento Temporal):")
+            lbl_evo.setStyleSheet("font-weight: bold; margin-top: 6px;")
+            t1_lay.addWidget(lbl_evo)
+            evo_det_rows = []
+            for r in self.results_list:
+                dl_map = r.get("date_letters") or {}
+                for d_it in (r.get("date_summary") or []):
+                    p10v, p90v = d_it.get("p10"), d_it.get("p90")
+                    p_str = (
+                        f"{fmt_br(p10v, 3)} – {fmt_br(p90v, 3)}"
+                        if (p10v is not None and p90v is not None)
+                        else "-"
+                    )
+                    if d_it.get("pct_baixo") is not None and d_it.get("pct_medio") is not None and d_it.get("pct_alto") is not None:
+                        z_str = f"{fmt_br(d_it['pct_baixo'], 1)}% / {fmt_br(d_it['pct_medio'], 1)}% / {fmt_br(d_it['pct_alto'], 1)}%"
+                    else:
+                        z_str = "-"
+                    raw_dl = str(d_it.get("date_label", ""))
+                    evo_det_rows.append([
+                        str(r["variable"]),
+                        format_date_display_pt(raw_dl) or raw_dl,
+                        f"+{int(round(d_it.get('days_elapsed', 0.0)))} d",
+                        fmt_br(d_it.get("mean", 0.0), 4),
+                        fmt_br(d_it.get("median", 0.0), 4),
+                        fmt_br(d_it.get("sd", 0.0), 4),
+                        p_str,
+                        z_str,
+                        str(dl_map.get(raw_dl, "-")),
+                    ])
+            tbl_evo = self._make_readonly_table(
+                len(evo_det_rows),
+                9,
+                ["Variável", "Data", "Dias", "Média", "Mediana", "DP", "Faixa P10–P90", "Zonas (B / M / A)", "Grupo"],
+            )
+            for ri, rvals in enumerate(evo_det_rows):
+                for ci, sv in enumerate(rvals):
+                    it = QTableWidgetItem(sv)
+                    if ci == 8:
+                        fb = it.font(); fb.setBold(True); it.setFont(fb)
+                    tbl_evo.setItem(ri, ci, it)
+            tbl_evo.resizeColumnsToContents()
+            t1_lay.addWidget(tbl_evo)
         else:
-            lbl_g = QLabel("Teste Global Entre Talhões (Sem ANOVA — Kruskal-Wallis / Mann-Whitney / Welch):")
+            lbl_g = QLabel("Teste Global Entre Talhões (Sem ANOVA — Kruskal-Wallis / Mann-Whitney / Welch / Zonas χ²):")
             lbl_g.setStyleSheet("font-weight: bold;")
             t1_lay.addWidget(lbl_g)
 
             tbl_g = self._make_readonly_table(
                 len(self.results_list),
-                7,
-                ["PDF", "Variável", "Coluna Talhão", "Nº Talhões", "Teste Aplicado", "Estatística", "p_valor"],
+                9,
+                ["PDF", "Variável", "Coluna Talhão", "Nº Talhões", "Base", "Teste Aplicado", "Estatística", "p_valor", "ε² / V"],
             )
+            method_notes = []
             for ri, r in enumerate(self.results_list):
                 chk = QCheckBox()
                 chk.setChecked(True)
@@ -246,13 +498,32 @@ class RelatorioTalhoesDialog(QDialog):
                 tbl_g.setCellWidget(ri, 0, chk)
                 pv = r.get("global_p", 1.0)
                 is_sig = pv < 0.05
+                basis = str(r.get("sampling_basis") or "")
+                if basis == "SUBBLOCOS_ESPACIAIS_INTRATALHAO":
+                    base_s = "Sub-blocos"
+                elif basis == "ZONAS_CHI2_VETOR":
+                    base_s = "Zonas χ²"
+                elif basis == "FEICOES":
+                    base_s = "Feições"
+                else:
+                    base_s = "N=1"
+                eps_v = r.get("epsilon_sq")
+                cv_v = r.get("cramers_v")
+                if eps_v is not None and float(eps_v) > 0.0:
+                    eff_s = f"ε² = {fmt_br(eps_v, 3)}"
+                elif cv_v is not None and float(cv_v) > 0.0:
+                    eff_s = f"V = {fmt_br(cv_v, 3)}"
+                else:
+                    eff_s = "-"
                 vals = [
                     str(r["variable"]),
                     str(r["field_col"]),
                     str(r["k"]),
+                    base_s,
                     str(r["test_name"]),
-                    f"{r['global_stat']:.3f}".replace(".", ","),
-                    f"{pv:.4f}".replace(".", ","),
+                    fmt_br(r["global_stat"], 3),
+                    fmt_p_br(pv),
+                    eff_s,
                 ]
                 for ci, sv in enumerate(vals, start=1):
                     it = QTableWidgetItem(sv)
@@ -261,10 +532,32 @@ class RelatorioTalhoesDialog(QDialog):
                         it.setForeground(QColor("#1B5E20"))
                         fb = it.font(); fb.setBold(True); it.setFont(fb)
                     tbl_g.setItem(ri, ci, it)
+                if r.get("method_note") and r["method_note"] not in method_notes:
+                    method_notes.append(localize_decimal_text(str(r["method_note"])))
             tbl_g.resizeColumnsToContents()
             t1_lay.addWidget(tbl_g)
 
-            lbl_d = QLabel("Resumo por Talhão e Agrupamento Estatístico:")
+            bf_alerts = self._collect_mode_alerts(self.results_list, default_kind="ENTRE_TALHOES")
+            if bf_alerts:
+                lbl_bfal = QLabel()
+                lbl_bfal.setTextFormat(Qt.TextFormat.RichText)
+                lbl_bfal.setWordWrap(True)
+                lbl_bfal.setText(alerts_to_html(bf_alerts[:6]))
+                t1_lay.addWidget(lbl_bfal)
+            elif method_notes:
+                lbl_mn = QLabel(method_notes[0])
+                lbl_mn.setWordWrap(True)
+                lbl_mn.setStyleSheet("font-size: 8.2pt; color: #37474F; background-color: #ECEFF1; padding: 4px 6px; border-radius: 4px;")
+                t1_lay.addWidget(lbl_mn)
+
+            ml_banner = self._format_ml_hotspot_banner(self.results_list)
+            if ml_banner:
+                lbl_ml = QLabel(ml_banner)
+                lbl_ml.setWordWrap(True)
+                lbl_ml.setStyleSheet("font-weight: bold; color: #1A237E; background-color: #E8EAF6; padding: 5px; border-radius: 4px;")
+                t1_lay.addWidget(lbl_ml)
+
+            lbl_d = QLabel("Resumo Agronômico por Talhão (IUD%, Zonas B/M/A, Déficit vs Líder e Agrupamento):")
             lbl_d.setStyleSheet("font-weight: bold; margin-top: 6px;")
             t1_lay.addWidget(lbl_d)
 
@@ -273,29 +566,86 @@ class RelatorioTalhoesDialog(QDialog):
                 gstats = r.get("group_stats") or {}
                 for g_nm in r.get("sorted_groups", []):
                     gs = gstats.get(g_nm, {})
+                    pb, pm, pa = gs.get("pct_baixo"), gs.get("pct_medio"), gs.get("pct_alto")
+                    z_s = (
+                        f"{fmt_br(pb, 0)}/{fmt_br(pm, 0)}/{fmt_br(pa, 0)}%"
+                        if (pb is not None and pm is not None and pa is not None)
+                        else "-"
+                    )
+                    iud_v = gs.get("iud_pct")
+                    iud_s = f"{fmt_br(iud_v, 1)}%" if iud_v is not None else "-"
+                    gap_v = gs.get("gap_to_best_pct")
+                    if gap_v is not None and abs(float(gap_v)) < 0.05:
+                        gap_s = "Líder"
+                    elif gap_v is not None:
+                        g_sign = "+" if float(gap_v) > 0 else "-"
+                        gap_s = f"{g_sign}{fmt_br(abs(float(gap_v)), 1)}%"
+                    else:
+                        gap_s = "-"
                     det_rows.append((
                         r["variable"], g_nm, gs.get("n", 0), gs.get("mean", 0.0), gs.get("sd", 0.0),
-                        gs.get("median", 0.0), gs.get("iqr", 0.0), r["letters"].get(g_nm, "-")
+                        gs.get("median", 0.0), gs.get("iqr", 0.0), iud_s, z_s, gap_s, r["letters"].get(g_nm, "-")
                     ))
             tbl_d = self._make_readonly_table(
-                len(det_rows), 8, ["Variável", "Talhão", "N", "Média", "DP", "Mediana", "IQR", "Grupo"]
+                len(det_rows),
+                11,
+                ["Variável", "Talhão", "N", "Média", "DP", "Mediana", "IQR", "IUD (%)", "Zonas (B/M/A)", "Déficit vs Líder", "Grupo"],
             )
-            for ri, (vn, gn, ng, mv, sdv, mdv, iqv, let) in enumerate(det_rows):
+            for ri, (vn, gn, ng, mv, sdv, mdv, iqv, iuds, zs, gaps, let) in enumerate(det_rows):
                 row_s = [
                     str(vn), str(gn), str(ng),
-                    f"{mv:.4f}".replace(".", ","),
-                    f"{sdv:.4f}".replace(".", ","),
-                    f"{mdv:.4f}".replace(".", ","),
-                    f"{iqv:.4f}".replace(".", ","),
-                    str(let),
+                    fmt_br(mv, 4),
+                    fmt_br(sdv, 4),
+                    fmt_br(mdv, 4),
+                    fmt_br(iqv, 4),
+                    iuds, zs, gaps, str(let),
                 ]
                 for ci, sv in enumerate(row_s):
                     it = QTableWidgetItem(sv)
-                    if ci == 7:
+                    if ci == 10:
                         fb = it.font(); fb.setBold(True); it.setFont(fb)
                     tbl_d.setItem(ri, ci, it)
             tbl_d.resizeColumnsToContents()
             t1_lay.addWidget(tbl_d)
+
+            pw_rows = []
+            for r in self.results_list:
+                for prw in (r.get("pairwise") or []):
+                    cd = prw.get("cliffs_delta")
+                    el = str(prw.get("effect_label") or "")
+                    hg = prw.get("hedges_g")
+                    if cd is not None:
+                        cd_sign = "+" if float(cd) > 0 else ("-" if float(cd) < 0 else "")
+                        ef_s = f"δ = {cd_sign}{fmt_br(abs(float(cd)), 3)} ({el})"
+                    elif hg is not None:
+                        hg_sign = "+" if float(hg) > 0 else ("-" if float(hg) < 0 else "")
+                        ef_s = f"d = {hg_sign}{fmt_br(abs(float(hg)), 2)} ({el})"
+                    else:
+                        ef_s = el or "-"
+                    dm_v = float(prw.get("diff_mean", 0.0))
+                    dm_sign = "+" if dm_v > 0 else ("-" if dm_v < 0 else "")
+                    pw_rows.append([
+                        str(r["variable"]),
+                        str(prw.get("pair", "")),
+                        f"{dm_sign}{fmt_br(abs(dm_v), 4)}",
+                        localize_decimal_text(str(prw.get("stat_label", ""))),
+                        fmt_p_br(prw.get("p_adj", 1.0)),
+                        ef_s,
+                    ])
+            if pw_rows:
+                lbl_pw = QLabel("Comparações Par-a-Par e Tamanho de Efeito (Cliff's δ / d):")
+                lbl_pw.setStyleSheet("font-weight: bold; margin-top: 6px;")
+                t1_lay.addWidget(lbl_pw)
+                tbl_pw = self._make_readonly_table(
+                    len(pw_rows),
+                    6,
+                    ["Variável", "Comparação", "Dif. Média", "Estatística", "p (Adj.)", "Cliff's δ / Efeito"],
+                )
+                for ri, rvals in enumerate(pw_rows):
+                    for ci, sv in enumerate(rvals):
+                        tbl_pw.setItem(ri, ci, QTableWidgetItem(sv))
+                tbl_pw.resizeColumnsToContents()
+                t1_lay.addWidget(tbl_pw)
 
         tabs.addTab(tab1, "Resultados Estatísticos")
 

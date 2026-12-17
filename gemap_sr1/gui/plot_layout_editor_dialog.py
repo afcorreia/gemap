@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Ferramenta 1D — Editor Interativo de Croqui Experimental 2D, Tratamentos e Talhões (GEMAP SR1 v0.30.0)."""
+"""Ferramenta 1D — Editor Interativo de Croqui Experimental 2D, Tratamentos (Quali/Quant), Doses e Talhões (GEMAP SR1 v0.50.0)."""
 import csv
 import io
+import math
 import random
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QColor, QBrush
@@ -11,9 +12,12 @@ from qgis.PyQt.QtWidgets import (
     QComboBox,
     QDialog,
     QFrame,
+    QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -31,11 +35,16 @@ from ..core.qt_compat import LAYER_FILTER_POLYGON, make_qgs_field
 from ..core.vector_ops import (
     AREA_MODE_EXPERIMENTO,
     AREA_MODE_TALHAO,
+    DOSE_UNIT_PRESETS,
     apply_categorized_plot_style,
     apply_plot_summary_style,
     compute_feature_area_ha,
+    extract_numeric_dose,
+    format_dose_label,
     generate_latin_square_matrix,
+    infer_treatment_nature_from_layer,
     infer_vector_area_mode,
+    parse_dose_values,
 )
 from ..core.version import PLUGIN_TITLE
 
@@ -83,7 +92,7 @@ class PlotLayoutEditorDialog(QDialog):
         t1 = QLabel("1D. Editor de Croqui Experimental, Tratamentos e Talhões")
         t1.setStyleSheet("color: #FFFFFF; font-weight: bold; font-size: 11pt; border: none;")
         t2 = QLabel(
-            "Renomeie tratamentos (T01 → nome real), configure Fator A/B ou cadastre Talhões Comerciais com atualização automática da tabela de atributos (preservando índices já extraídos)."
+            "Renomeie tratamentos (T01 → nome real ou doses com unidade), configure Fator A/B (Qualitativo/Quantitativo) ou cadastre Talhões Comerciais com atualização automática da tabela de atributos (preservando índices já extraídos)."
         )
         t2.setWordWrap(True)
         t2.setStyleSheet("color: #DCE1F9; font-size: 8.3pt; border: none;")
@@ -106,7 +115,8 @@ class PlotLayoutEditorDialog(QDialog):
         top_row.addWidget(QLabel("Modo da Camada:"))
         self.cmb_mode = QComboBox()
         self.cmb_mode.addItem("Experimento Agronômico (Parcelas / Tratamentos)", AREA_MODE_EXPERIMENTO)
-        self.cmb_mode.addItem("Talhões Comerciais / Zonas de Manejo", AREA_MODE_TALHAO)
+        self.cmb_mode.addItem("Talhões Comerciais / Zonas de Manejo (Padrão)", AREA_MODE_TALHAO)
+        self.cmb_mode.setCurrentIndex(1)
         self.cmb_mode.currentIndexChanged.connect(self._on_mode_changed)
         self.cmb_area_mode = self.cmb_mode
         top_row.addWidget(self.cmb_mode)
@@ -133,6 +143,91 @@ class PlotLayoutEditorDialog(QDialog):
         self.lbl_tab1_hint.setStyleSheet("font-size: 8.4pt; color: #455A64;")
         t1_lay.addWidget(self.lbl_tab1_hint)
 
+        # Painel de Natureza dos Tratamentos / Doses Quantitativas (v0.50.0 — visível em Modo Experimento)
+        self.grp_quant = QGroupBox("Natureza dos Tratamentos & Doses Quantitativas (Regressão Polinomial)")
+        self.grp_quant.setStyleSheet(step_box_stylesheet("#00695C", self._dark))
+        q_lay = QVBoxLayout(self.grp_quant)
+        q_lay.setSpacing(6)
+
+        # Bloco Unifatorial (DIC / DBC / DQL)
+        self.w_quant_unif = QWidget()
+        qu_lay = QHBoxLayout(self.w_quant_unif)
+        qu_lay.setContentsMargins(0, 0, 0, 0)
+        qu_lay.setSpacing(6)
+        qu_lay.addWidget(QLabel("Natureza:"))
+        self.cmb_trat_nature = QComboBox()
+        self.cmb_trat_nature.addItems(["Qualitativo (T1, T2...)", "Quantitativo (Doses + Unidade)"])
+        self.cmb_trat_nature.currentIndexChanged.connect(self._on_quant_controls_changed)
+        qu_lay.addWidget(self.cmb_trat_nature)
+
+        self.lbl_dose_unit = QLabel("Unidade:")
+        self.cmb_dose_unit = QComboBox()
+        self.cmb_dose_unit.setEditable(True)
+        self.cmb_dose_unit.addItems(DOSE_UNIT_PRESETS)
+        self.cmb_dose_unit.setMinimumWidth(92)
+        self.cmb_dose_unit.setToolTip("Selecione uma unidade padrão ou digite livremente (ex.: kg/ha, L/ha, mL/L, DAS)")
+        self.cmb_dose_unit.currentTextChanged.connect(self._on_unit_text_changed)
+        qu_lay.addWidget(self.lbl_dose_unit)
+        qu_lay.addWidget(self.cmb_dose_unit)
+
+        self.lbl_doses = QLabel("Doses:")
+        self.txt_doses = QLineEdit()
+        self.txt_doses.setPlaceholderText("Ex.: 0; 50; 100; 150; 200")
+        self.txt_doses.setToolTip("Informe as doses separadas por ';', ',' ou espaço (aceita vírgula pt-BR ex.: 0; 2,5; 5; 7,5)")
+        self.btn_apply_doses = QPushButton("Aplicar Doses")
+        self.btn_apply_doses.setToolTip("Substitui T01, T02... pelas doses formatadas com unidade e grava Dose_Val")
+        self.btn_apply_doses.clicked.connect(self._apply_unifactor_doses)
+        qu_lay.addWidget(self.lbl_doses)
+        qu_lay.addWidget(self.txt_doses, 1)
+        qu_lay.addWidget(self.btn_apply_doses)
+        q_lay.addWidget(self.w_quant_unif)
+
+        # Bloco Fatorial Duplo / Split-Plot (Fator A e Fator B independentes)
+        self.w_quant_fact = QWidget()
+        qf_grid = QGridLayout(self.w_quant_fact)
+        qf_grid.setContentsMargins(0, 0, 0, 0)
+        qf_grid.setHorizontalSpacing(6)
+        qf_grid.setVerticalSpacing(4)
+
+        qf_grid.addWidget(QLabel("Fator A:"), 0, 0)
+        self.cmb_fa_nature = QComboBox()
+        self.cmb_fa_nature.addItems(["Qualitativo", "Quantitativo (Doses + Unidade)"])
+        self.cmb_fa_nature.currentIndexChanged.connect(self._on_quant_controls_changed)
+        qf_grid.addWidget(self.cmb_fa_nature, 0, 1)
+        self.cmb_fa_unit = QComboBox()
+        self.cmb_fa_unit.setEditable(True)
+        self.cmb_fa_unit.addItems(DOSE_UNIT_PRESETS)
+        self.cmb_fa_unit.setMinimumWidth(84)
+        self.cmb_fa_unit.setToolTip("Unidade do Fator A (editável)")
+        qf_grid.addWidget(self.cmb_fa_unit, 0, 2)
+        self.txt_fa_doses = QLineEdit()
+        self.txt_fa_doses.setPlaceholderText("Doses Fator A (ex.: 0; 50; 100; 150)")
+        qf_grid.addWidget(self.txt_fa_doses, 0, 3)
+        self.btn_apply_fa_doses = QPushButton("Aplicar A")
+        self.btn_apply_fa_doses.clicked.connect(lambda: self._apply_factor_doses("A"))
+        qf_grid.addWidget(self.btn_apply_fa_doses, 0, 4)
+
+        qf_grid.addWidget(QLabel("Fator B:"), 1, 0)
+        self.cmb_fb_nature = QComboBox()
+        self.cmb_fb_nature.addItems(["Qualitativo", "Quantitativo (Doses + Unidade)"])
+        self.cmb_fb_nature.currentIndexChanged.connect(self._on_quant_controls_changed)
+        qf_grid.addWidget(self.cmb_fb_nature, 1, 1)
+        self.cmb_fb_unit = QComboBox()
+        self.cmb_fb_unit.setEditable(True)
+        self.cmb_fb_unit.addItems(DOSE_UNIT_PRESETS)
+        self.cmb_fb_unit.setMinimumWidth(84)
+        self.cmb_fb_unit.setToolTip("Unidade do Fator B (editável)")
+        qf_grid.addWidget(self.cmb_fb_unit, 1, 2)
+        self.txt_fb_doses = QLineEdit()
+        self.txt_fb_doses.setPlaceholderText("Doses Fator B (ex.: 0; 2,5; 5; 7,5)")
+        qf_grid.addWidget(self.txt_fb_doses, 1, 3)
+        self.btn_apply_fb_doses = QPushButton("Aplicar B")
+        self.btn_apply_fb_doses.clicked.connect(lambda: self._apply_factor_doses("B"))
+        qf_grid.addWidget(self.btn_apply_fb_doses, 1, 4)
+        qf_grid.setColumnStretch(3, 1)
+        q_lay.addWidget(self.w_quant_fact)
+        t1_lay.addWidget(self.grp_quant)
+
         self.tbl_dict = QTableWidget()
         self.tbl_dict.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.tbl_dict.itemChanged.connect(self._on_dict_item_changed)
@@ -148,13 +243,15 @@ class PlotLayoutEditorDialog(QDialog):
         t1_btns.addWidget(btn_add_treat)
         t1_btns.addStretch()
         t1_lay.addLayout(t1_btns)
-        self.tabs.addTab(tab1, "1. Tratamentos / Talhões")
+        self.tabs.addTab(tab1, "1. Cadastro de Talhões")
 
         # Aba 2: Croqui Matricial 2D (Linha x Coluna) & Sorteio
         tab2 = QWidget()
         t2_lay = QVBoxLayout(tab2)
 
-        rand_row = QHBoxLayout()
+        self.w_rand_row = QWidget()
+        rand_row = QHBoxLayout(self.w_rand_row)
+        rand_row.setContentsMargins(0, 0, 0, 0)
         rand_row.addWidget(QLabel("Sorteio do Croqui:"))
         self.cmb_rand_design = QComboBox()
         self.cmb_rand_design.addItems([
@@ -175,7 +272,7 @@ class PlotLayoutEditorDialog(QDialog):
         btn_sortear = QPushButton("Sortear Croqui")
         btn_sortear.clicked.connect(self._randomize_croqui)
         rand_row.addWidget(btn_sortear)
-        t2_lay.addLayout(rand_row)
+        t2_lay.addWidget(self.w_rand_row)
 
         self.tbl_croqui = QTableWidget()
         self.tbl_croqui.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -218,7 +315,7 @@ class PlotLayoutEditorDialog(QDialog):
             self._on_layer_changed(vlayer)
 
     def _current_mode(self):
-        return int(self.cmb_mode.currentData() if self.cmb_mode.currentData() is not None else AREA_MODE_EXPERIMENTO)
+        return int(self.cmb_mode.currentData() if self.cmb_mode.currentData() is not None else AREA_MODE_TALHAO)
 
     def _on_layer_changed(self, lyr):
         self.vlayer = lyr if (isinstance(lyr, QgsVectorLayer) and lyr.isValid()) else None
@@ -228,7 +325,8 @@ class PlotLayoutEditorDialog(QDialog):
             self.tbl_dict.setRowCount(0)
             self.tbl_croqui.setRowCount(0)
             self.tbl_croqui.setColumnCount(0)
-            self.lbl_status.setText("Selecione uma camada poligonal válida.")
+            self._sync_mode_visibility()
+            self.lbl_status.setText("Selecione uma camada poligonal válida (Modo padrão: Talhões Comerciais).")
             return
 
         self._loading = True
@@ -241,6 +339,27 @@ class PlotLayoutEditorDialog(QDialog):
             has_fac = ("Fator_A" in fnames) or ("Fator_B" in fnames)
             self.chk_factors.setChecked(has_fac)
 
+            def _opt_float(feat, col_name):
+                if col_name not in fnames:
+                    return None
+                raw_v = feat[col_name]
+                if raw_v is None or str(raw_v).strip().upper() in ("", "NULL"):
+                    return None
+                try:
+                    fv = float(str(raw_v).replace(",", "."))
+                    return fv if math.isfinite(fv) else None
+                except (TypeError, ValueError):
+                    return None
+
+            def _opt_str(feat, col_name, default=""):
+                if col_name not in fnames:
+                    return default
+                raw_v = feat[col_name]
+                if raw_v is None:
+                    return default
+                s = str(raw_v).strip()
+                return default if s.upper() == "NULL" else s
+
             feats = list(self.vlayer.getFeatures())
             for i, ft in enumerate(feats, 1):
                 g = ft.geometry()
@@ -248,17 +367,24 @@ class PlotLayoutEditorDialog(QDialog):
                 pid = int(ft["Plot_ID"]) if ("Plot_ID" in fnames and ft["Plot_ID"] is not None) else i
                 lin = int(ft["Linha"]) if ("Linha" in fnames and ft["Linha"] is not None) else 1
                 col = int(ft["Coluna"]) if ("Coluna" in fnames and ft["Coluna"] is not None) else i
-                blk = str(ft["Bloco"]).strip() if ("Bloco" in fnames and ft["Bloco"] is not None) else f"B{lin:02d}"
-                trt = str(ft["Tratamento"]).strip() if ("Tratamento" in fnames and ft["Tratamento"] is not None) else f"T{((i - 1) % 4) + 1:02d}"
-                tcod = str(ft["Trat_Cod"]).strip() if ("Trat_Cod" in fnames and ft["Trat_Cod"] is not None) else trt
-                tal = str(ft["Talhao"]).strip() if ("Talhao" in fnames and ft["Talhao"] is not None) else (
-                    str(ft["Nome"]).strip() if ("Nome" in fnames and ft["Nome"] is not None) else f"Talhao_{pid:02d}"
-                )
-                cult = str(ft["Cultivar"]).strip() if ("Cultivar" in fnames and ft["Cultivar"] is not None) else ""
-                safra = str(ft["Safra"]).strip() if ("Safra" in fnames and ft["Safra"] is not None) else ""
-                zm = str(ft["Zona_Manejo"]).strip() if ("Zona_Manejo" in fnames and ft["Zona_Manejo"] is not None) else ""
-                fa = str(ft["Fator_A"]).strip() if ("Fator_A" in fnames and ft["Fator_A"] is not None) else ""
-                fb = str(ft["Fator_B"]).strip() if ("Fator_B" in fnames and ft["Fator_B"] is not None) else ""
+                blk = _opt_str(ft, "Bloco", f"B{lin:02d}") or f"B{lin:02d}"
+                trt = _opt_str(ft, "Tratamento", f"T{((i - 1) % 4) + 1:02d}") or f"T{((i - 1) % 4) + 1:02d}"
+                tcod = _opt_str(ft, "Trat_Cod", trt) or trt
+                tal = _opt_str(ft, "Talhao", "") or _opt_str(ft, "Nome", "") or f"Talhao_{pid:02d}"
+                cult = _opt_str(ft, "Cultivar", "")
+                safra = _opt_str(ft, "Safra", "")
+                zm = _opt_str(ft, "Zona_Manejo", "")
+                fa = _opt_str(ft, "Fator_A", "")
+                fb = _opt_str(ft, "Fator_B", "")
+                t_tipo = _opt_str(ft, "Trat_Tipo", "Qualitativo") or "Qualitativo"
+                d_val = _opt_float(ft, "Dose_Val")
+                d_unid = _opt_str(ft, "Dose_Unid", "")
+                fa_tipo = _opt_str(ft, "FatorA_Tipo", "Qualitativo") or "Qualitativo"
+                fa_val = _opt_float(ft, "FatorA_Val")
+                fa_unid = _opt_str(ft, "FatorA_Unid", "")
+                fb_tipo = _opt_str(ft, "FatorB_Tipo", "Qualitativo") or "Qualitativo"
+                fb_val = _opt_float(ft, "FatorB_Val")
+                fb_unid = _opt_str(ft, "FatorB_Unid", "")
                 self._features_meta.append({
                     "fid": ft.id(),
                     "Plot_ID": pid,
@@ -273,8 +399,44 @@ class PlotLayoutEditorDialog(QDialog):
                     "Zona_Manejo": zm,
                     "Fator_A": fa,
                     "Fator_B": fb,
+                    "Trat_Tipo": t_tipo,
+                    "Dose_Val": d_val,
+                    "Dose_Unid": d_unid,
+                    "FatorA_Tipo": fa_tipo,
+                    "FatorA_Val": fa_val,
+                    "FatorA_Unid": fa_unid,
+                    "FatorB_Tipo": fb_tipo,
+                    "FatorB_Val": fb_val,
+                    "FatorB_Unid": fb_unid,
                     "Area_ha": area_ha,
                 })
+
+            # Recarrega controles quantitativos a partir dos metadados da camada
+            nat_info = infer_treatment_nature_from_layer(self.vlayer)
+            is_q_uni = (nat_info.get("treatment_nature") == "Quantitativo")
+            self.cmb_trat_nature.setCurrentIndex(1 if is_q_uni else 0)
+            self.cmb_dose_unit.setCurrentText(str(nat_info.get("dose_unit") or ""))
+            d_list = nat_info.get("doses") or []
+            self.txt_doses.setText("; ".join(format_dose_label(v, "") for v in d_list) if is_q_uni and d_list else "")
+            if is_q_uni:
+                for fm in self._features_meta:
+                    fm["Trat_Tipo"] = "Quantitativo"
+                    if fm["Dose_Val"] is None and fm["Tratamento"] in (nat_info.get("dose_map") or {}):
+                        fm["Dose_Val"] = nat_info["dose_map"][fm["Tratamento"]]
+                    if not fm["Dose_Unid"]:
+                        fm["Dose_Unid"] = str(nat_info.get("dose_unit") or "")
+
+            is_q_fa = (nat_info.get("factor_a_nature") == "Quantitativo")
+            self.cmb_fa_nature.setCurrentIndex(1 if is_q_fa else 0)
+            self.cmb_fa_unit.setCurrentText(str(nat_info.get("factor_a_unit") or ""))
+            fa_dlist = nat_info.get("factor_a_dose_list") or []
+            self.txt_fa_doses.setText("; ".join(format_dose_label(v, "") for v in fa_dlist) if is_q_fa and fa_dlist else "")
+
+            is_q_fb = (nat_info.get("factor_b_nature") == "Quantitativo")
+            self.cmb_fb_nature.setCurrentIndex(1 if is_q_fb else 0)
+            self.cmb_fb_unit.setCurrentText(str(nat_info.get("factor_b_unit") or ""))
+            fb_dlist = nat_info.get("factor_b_dose_list") or []
+            self.txt_fb_doses.setText("; ".join(format_dose_label(v, "") for v in fb_dlist) if is_q_fb and fb_dlist else "")
         finally:
             self._loading = False
 
@@ -292,10 +454,167 @@ class PlotLayoutEditorDialog(QDialog):
 
     def _sync_mode_visibility(self):
         is_talhao = (self._current_mode() == AREA_MODE_TALHAO)
+        use_fac = (not is_talhao) and self.chk_factors.isChecked()
         self.chk_factors.setVisible(not is_talhao)
         self.btn_add_treat.setVisible(not is_talhao)
+        if hasattr(self, "grp_quant") and self.grp_quant is not None:
+            self.grp_quant.setVisible(not is_talhao)
+            self.w_quant_unif.setVisible((not is_talhao) and (not use_fac))
+            self.w_quant_fact.setVisible(use_fac)
+            q_uni = (self.cmb_trat_nature.currentIndex() == 1)
+            for w in (self.lbl_dose_unit, self.cmb_dose_unit, self.lbl_doses, self.txt_doses, self.btn_apply_doses):
+                w.setEnabled(q_uni)
+            q_fa = (self.cmb_fa_nature.currentIndex() == 1)
+            for w in (self.cmb_fa_unit, self.txt_fa_doses, self.btn_apply_fa_doses):
+                w.setEnabled(q_fa)
+            q_fb = (self.cmb_fb_nature.currentIndex() == 1)
+            for w in (self.cmb_fb_unit, self.txt_fb_doses, self.btn_apply_fb_doses):
+                w.setEnabled(q_fb)
+        if hasattr(self, "w_rand_row") and self.w_rand_row is not None:
+            self.w_rand_row.setVisible(not is_talhao)
+        if hasattr(self, "tabs") and self.tabs is not None:
+            self.tabs.setTabText(0, "1. Cadastro de Talhões" if is_talhao else "1. Tratamentos Experimentais")
+            self.tabs.setTabText(1, "2. Matriz 2D de Talhões" if is_talhao else "2. Croqui Matricial 2D & Sorteio")
         if not self._loading:
             self._populate_dict_table()
+
+    def _on_quant_controls_changed(self):
+        if self._loading:
+            return
+        if not self.chk_factors.isChecked():
+            is_q = (self.cmb_trat_nature.currentIndex() == 1)
+            u = self.cmb_dose_unit.currentText().strip()
+            for fm in self._features_meta:
+                fm["Trat_Tipo"] = "Quantitativo" if is_q else "Qualitativo"
+                if is_q:
+                    fm["Dose_Unid"] = u
+                    if fm.get("Dose_Val") is None:
+                        dv, _du = extract_numeric_dose(fm.get("Tratamento"))
+                        if dv is not None:
+                            fm["Dose_Val"] = dv
+                else:
+                    fm["Dose_Val"] = None
+                    fm["Dose_Unid"] = ""
+        else:
+            q_fa = (self.cmb_fa_nature.currentIndex() == 1)
+            q_fb = (self.cmb_fb_nature.currentIndex() == 1)
+            ua = self.cmb_fa_unit.currentText().strip()
+            ub = self.cmb_fb_unit.currentText().strip()
+            for fm in self._features_meta:
+                fm["FatorA_Tipo"] = "Quantitativo" if q_fa else "Qualitativo"
+                fm["FatorA_Unid"] = ua if q_fa else ""
+                if q_fa and fm.get("FatorA_Val") is None:
+                    dv, _ = extract_numeric_dose(fm.get("Fator_A"))
+                    if dv is not None:
+                        fm["FatorA_Val"] = dv
+                elif not q_fa:
+                    fm["FatorA_Val"] = None
+                fm["FatorB_Tipo"] = "Quantitativo" if q_fb else "Qualitativo"
+                fm["FatorB_Unid"] = ub if q_fb else ""
+                if q_fb and fm.get("FatorB_Val") is None:
+                    dv, _ = extract_numeric_dose(fm.get("Fator_B"))
+                    if dv is not None:
+                        fm["FatorB_Val"] = dv
+                elif not q_fb:
+                    fm["FatorB_Val"] = None
+        self._sync_mode_visibility()
+
+    def _on_unit_text_changed(self, text):
+        if self._loading or self.cmb_trat_nature.currentIndex() != 1:
+            return
+        u = str(text or "").strip()
+        for fm in self._features_meta:
+            fm["Dose_Unid"] = u
+
+    def _apply_unifactor_doses(self):
+        """Aplica lista de doses + unidade aos códigos de tratamento (T01, T02...) no croqui unifatorial."""
+        doses = parse_dose_values(self.txt_doses.text())
+        if len(doses) < 2:
+            QMessageBox.warning(
+                self,
+                "Doses Quantitativas",
+                "Informe ao menos 2 doses numéricas válidas separadas por ';', ',' ou espaço (ex.: 0; 50; 100; 150; 200).",
+            )
+            return
+        unit = self.cmb_dose_unit.currentText().strip()
+        self.cmb_trat_nature.setCurrentIndex(1)
+
+        # Mapeia códigos existentes ordenados para as doses informadas
+        codes = []
+        seen_c = set()
+        for fm in self._features_meta:
+            tc = fm["Trat_Cod"] or fm["Tratamento"] or "T01"
+            if tc not in seen_c:
+                seen_c.add(tc)
+                codes.append(tc)
+        codes.sort()
+
+        if codes:
+            code_to_dose = {tc: doses[i % len(doses)] for i, tc in enumerate(codes)}
+            for fm in self._features_meta:
+                tc = fm["Trat_Cod"] or fm["Tratamento"] or "T01"
+                dv = code_to_dose[tc]
+                fm["Tratamento"] = format_dose_label(dv, unit)
+                fm["Trat_Tipo"] = "Quantitativo"
+                fm["Dose_Val"] = float(dv)
+                fm["Dose_Unid"] = unit
+
+        self._populate_tables()
+        self.lbl_status.setText(
+            f"{len(doses)} dose(s) aplicada(s) ({', '.join(format_dose_label(d, unit) for d in doses)}). "
+            "Clique em 'Aplicar na Tabela de Atributos' para gravar na camada."
+        )
+
+    def _apply_factor_doses(self, axis="A"):
+        """Aplica doses quantitativas + unidade ao Fator A ou Fator B (Fatorial / Split-Plot)."""
+        is_a = (str(axis).upper() == "A")
+        txt_w = self.txt_fa_doses if is_a else self.txt_fb_doses
+        unit_w = self.cmb_fa_unit if is_a else self.cmb_fb_unit
+        nat_w = self.cmb_fa_nature if is_a else self.cmb_fb_nature
+
+        doses = parse_dose_values(txt_w.text())
+        if len(doses) < 2:
+            QMessageBox.warning(
+                self,
+                f"Doses Fator {axis}",
+                f"Informe ao menos 2 doses numéricas válidas para o Fator {axis} (ex.: 0; 50; 100; 150).",
+            )
+            return
+
+        unit = unit_w.currentText().strip()
+        nat_w.setCurrentIndex(1)
+        f_col = "Fator_A" if is_a else "Fator_B"
+        t_col = "FatorA_Tipo" if is_a else "FatorB_Tipo"
+        v_col = "FatorA_Val" if is_a else "FatorB_Val"
+        u_col = "FatorA_Unid" if is_a else "FatorB_Unid"
+
+        existing_lvls = sorted({fm[f_col] for fm in self._features_meta if str(fm.get(f_col) or "").strip()})
+        if existing_lvls:
+            lvl_map = {lv: doses[i % len(doses)] for i, lv in enumerate(existing_lvls)}
+            for fm in self._features_meta:
+                lv = str(fm.get(f_col) or "").strip()
+                dv = lvl_map.get(lv, doses[0])
+                fm[f_col] = format_dose_label(dv, unit)
+                fm[t_col] = "Quantitativo"
+                fm[v_col] = float(dv)
+                fm[u_col] = unit
+        else:
+            # Se a coluna do fator ainda estava vazia, distribui ciclicamente pelos códigos de tratamento
+            codes = sorted({(fm["Trat_Cod"] or fm["Tratamento"] or "T01") for fm in self._features_meta})
+            code_map = {tc: doses[i % len(doses)] for i, tc in enumerate(codes)}
+            for fm in self._features_meta:
+                tc = fm["Trat_Cod"] or fm["Tratamento"] or "T01"
+                dv = code_map[tc]
+                fm[f_col] = format_dose_label(dv, unit)
+                fm[t_col] = "Quantitativo"
+                fm[v_col] = float(dv)
+                fm[u_col] = unit
+
+        self._populate_tables()
+        self.lbl_status.setText(
+            f"Doses do Fator {axis} aplicadas ({', '.join(format_dose_label(d, unit) for d in doses)}). "
+            "Clique em 'Aplicar na Tabela de Atributos' para gravar na camada."
+        )
 
     def _populate_tables(self):
         self._populate_dict_table()
@@ -323,12 +642,18 @@ class PlotLayoutEditorDialog(QDialog):
                             it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                         self.tbl_dict.setItem(r_i, c_i, it)
             else:
-                self.lbl_tab1_hint.setText(
-                    "Modo Experimento Agronômico: renomeie cada código (ex.: T01 → Testemunha) para atualizar automaticamente "
-                    "todas as parcelas correspondentes no croqui e na tabela de atributos."
-                )
                 use_fac = self.chk_factors.isChecked()
-                cols = ["Trat_Cod", "Nome do Tratamento"] + (["Fator_A", "Fator_B"] if use_fac else []) + ["N_Parcelas"]
+                is_q_uni = (not use_fac) and (self.cmb_trat_nature.currentIndex() == 1)
+                self.lbl_tab1_hint.setText(
+                    "Modo Experimento Agronômico: renomeie códigos (T01 → nome real) ou defina Doses + Unidade acima "
+                    "para habilitar Regressão Polinomial automática na Etapa 3C."
+                )
+                if use_fac:
+                    cols = ["Trat_Cod", "Nome do Tratamento", "Fator_A", "Fator_B", "N_Parcelas"]
+                elif is_q_uni:
+                    cols = ["Trat_Cod", "Nome do Tratamento", "Dose_Val", "N_Parcelas"]
+                else:
+                    cols = ["Trat_Cod", "Nome do Tratamento", "N_Parcelas"]
                 self.tbl_dict.setColumnCount(len(cols))
                 self.tbl_dict.setHorizontalHeaderLabels(cols)
 
@@ -336,14 +661,26 @@ class PlotLayoutEditorDialog(QDialog):
                 for fm in self._features_meta:
                     tc = fm["Trat_Cod"] or fm["Tratamento"] or "T01"
                     if tc not in seen:
-                        seen[tc] = {"nome": fm["Tratamento"] or tc, "fa": fm["Fator_A"], "fb": fm["Fator_B"], "n": 0}
+                        seen[tc] = {
+                            "nome": fm["Tratamento"] or tc,
+                            "fa": fm["Fator_A"],
+                            "fb": fm["Fator_B"],
+                            "dose": fm.get("Dose_Val"),
+                            "n": 0,
+                        }
                     seen[tc]["n"] += 1
 
                 codes = sorted(seen.keys())
                 self.tbl_dict.setRowCount(len(codes))
                 for r_i, tc in enumerate(codes):
                     info = seen[tc]
-                    row_vals = [tc, info["nome"]] + ([info["fa"], info["fb"]] if use_fac else []) + [str(info["n"])]
+                    if use_fac:
+                        row_vals = [tc, info["nome"], info["fa"], info["fb"], str(info["n"])]
+                    elif is_q_uni:
+                        d_s = format_dose_label(info["dose"], "") if info["dose"] is not None else ""
+                        row_vals = [tc, info["nome"], d_s, str(info["n"])]
+                    else:
+                        row_vals = [tc, info["nome"], str(info["n"])]
                     for c_i, v in enumerate(row_vals):
                         it = QTableWidgetItem(str(v))
                         if c_i in (0, len(row_vals) - 1):
@@ -409,6 +746,11 @@ class PlotLayoutEditorDialog(QDialog):
                 it_n = QTableWidgetItem("0")
                 it_n.setFlags(it_n.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.tbl_dict.setItem(r, 4, it_n)
+            elif self.cmb_trat_nature.currentIndex() == 1:
+                self.tbl_dict.setItem(r, 2, QTableWidgetItem(""))
+                it_n = QTableWidgetItem("0")
+                it_n.setFlags(it_n.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.tbl_dict.setItem(r, 3, it_n)
             else:
                 it_n = QTableWidgetItem("0")
                 it_n.setFlags(it_n.flags() & ~Qt.ItemFlag.ItemIsEditable)
@@ -433,14 +775,39 @@ class PlotLayoutEditorDialog(QDialog):
                 return
             tc = tc_item.text().strip()
             new_val = item.text().strip()
+            use_fac = self.chk_factors.isChecked()
+            is_q_uni = (not use_fac) and (self.cmb_trat_nature.currentIndex() == 1)
+            unit_u = self.cmb_dose_unit.currentText().strip()
             for fm in self._features_meta:
                 if fm["Trat_Cod"] == tc or fm["Tratamento"] == tc:
                     if c == 1 and new_val:
                         fm["Tratamento"] = new_val
-                    elif self.chk_factors.isChecked() and c == 2:
+                        if is_q_uni:
+                            dv, du = extract_numeric_dose(new_val)
+                            if dv is not None:
+                                fm["Dose_Val"] = dv
+                                fm["Dose_Unid"] = unit_u or du
+                    elif is_q_uni and c == 2:
+                        dv, _du = extract_numeric_dose(new_val)
+                        fm["Dose_Val"] = dv
+                        fm["Trat_Tipo"] = "Quantitativo"
+                        fm["Dose_Unid"] = unit_u
+                        if dv is not None:
+                            fm["Tratamento"] = format_dose_label(dv, unit_u)
+                    elif use_fac and c == 2:
                         fm["Fator_A"] = new_val
-                    elif self.chk_factors.isChecked() and c == 3:
+                        if self.cmb_fa_nature.currentIndex() == 1:
+                            dv, du = extract_numeric_dose(new_val)
+                            fm["FatorA_Val"] = dv
+                            fm["FatorA_Tipo"] = "Quantitativo"
+                            fm["FatorA_Unid"] = self.cmb_fa_unit.currentText().strip() or du
+                    elif use_fac and c == 3:
                         fm["Fator_B"] = new_val
+                        if self.cmb_fb_nature.currentIndex() == 1:
+                            dv, du = extract_numeric_dose(new_val)
+                            fm["FatorB_Val"] = dv
+                            fm["FatorB_Tipo"] = "Quantitativo"
+                            fm["FatorB_Unid"] = self.cmb_fb_unit.currentText().strip() or du
             self._populate_croqui_table()
 
     def _on_croqui_cell_changed(self, item):
@@ -578,8 +945,35 @@ class PlotLayoutEditorDialog(QDialog):
                         fm.update({"Trat_Cod": comb, "Tratamento": comb, "Fator_A": ai, "Fator_B": bj, "Bloco": f"B{ri + 1:02d}"})
             self.chk_factors.setChecked(True)
 
+        self._sync_numeric_doses_from_labels()
         self._populate_tables()
         self.lbl_status.setText(f"Sorteio '{self.cmb_rand_design.currentText()}' aplicado ao croqui (clique em Aplicar para gravar na camada).")
+
+    def _sync_numeric_doses_from_labels(self):
+        """Sincroniza Dose_Val / FatorA_Val / FatorB_Val a partir dos rótulos ativos após sorteio ou colagem."""
+        use_fac = self.chk_factors.isChecked()
+        is_q_uni = (not use_fac) and (self.cmb_trat_nature.currentIndex() == 1)
+        q_fa = use_fac and (self.cmb_fa_nature.currentIndex() == 1)
+        q_fb = use_fac and (self.cmb_fb_nature.currentIndex() == 1)
+        u_uni = self.cmb_dose_unit.currentText().strip()
+        u_a = self.cmb_fa_unit.currentText().strip()
+        u_b = self.cmb_fb_unit.currentText().strip()
+        for fm in self._features_meta:
+            if is_q_uni:
+                dv, du = extract_numeric_dose(fm.get("Tratamento"))
+                fm["Trat_Tipo"] = "Quantitativo"
+                fm["Dose_Val"] = dv
+                fm["Dose_Unid"] = u_uni or du
+            if q_fa:
+                dva, dua = extract_numeric_dose(fm.get("Fator_A"))
+                fm["FatorA_Tipo"] = "Quantitativo"
+                fm["FatorA_Val"] = dva
+                fm["FatorA_Unid"] = u_a or dua
+            if q_fb:
+                dvb, dub = extract_numeric_dose(fm.get("Fator_B"))
+                fm["FatorB_Tipo"] = "Quantitativo"
+                fm["FatorB_Val"] = dvb
+                fm["FatorB_Unid"] = u_b or dub
 
     def apply_clipboard_text(self, raw_text):
         """Aplica texto tabular TSV/CSV (colado do Excel/Calc) na matriz 2D do croqui ou lista de nomes."""
@@ -620,6 +1014,7 @@ class PlotLayoutEditorDialog(QDialog):
                     updated += 1
 
         if updated > 0:
+            self._sync_numeric_doses_from_labels()
             self._populate_tables()
             self.lbl_status.setText(f"{updated} célula(s) atualizada(s) a partir da área de transferência.")
         return updated
@@ -671,11 +1066,23 @@ class PlotLayoutEditorDialog(QDialog):
                     ("Bloco", "string"),
                     ("Tratamento", "string"),
                     ("Trat_Cod", "string"),
+                    ("Trat_Tipo", "string"),
+                    ("Dose_Val", "double"),
+                    ("Dose_Unid", "string"),
                     ("Codigo", "string"),
                     ("Area_ha", "double"),
                 ]
                 if use_fac:
-                    needed.extend([("Fator_A", "string"), ("Fator_B", "string")])
+                    needed.extend([
+                        ("Fator_A", "string"),
+                        ("Fator_B", "string"),
+                        ("FatorA_Tipo", "string"),
+                        ("FatorA_Val", "double"),
+                        ("FatorA_Unid", "string"),
+                        ("FatorB_Tipo", "string"),
+                        ("FatorB_Val", "double"),
+                        ("FatorB_Unid", "string"),
+                    ])
 
             to_add = [make_qgs_field(nm, kind) for nm, kind in needed if nm not in existing_names]
             if to_add:
@@ -688,7 +1095,12 @@ class PlotLayoutEditorDialog(QDialog):
             if is_talhao:
                 del_idxs = [
                     self.vlayer.fields().indexFromName(cn)
-                    for cn in ("Tratamento", "Trat_Cod", "Bloco", "Fator_A", "Fator_B")
+                    for cn in (
+                        "Tratamento", "Trat_Cod", "Trat_Tipo", "Dose_Val", "Dose_Unid",
+                        "Bloco", "Fator_A", "Fator_B",
+                        "FatorA_Tipo", "FatorA_Val", "FatorA_Unid",
+                        "FatorB_Tipo", "FatorB_Val", "FatorB_Unid",
+                    )
                     if self.vlayer.fields().indexFromName(cn) >= 0
                 ]
                 if del_idxs:
@@ -721,6 +1133,11 @@ class PlotLayoutEditorDialog(QDialog):
                     lbl_top = str(fm["Talhao"])
                 else:
                     cod = f"P{int(fm['Plot_ID']):03d}_{fm['Bloco']}_{fm['Trat_Cod'] or fm['Tratamento']}"
+                    is_q_uni = (not use_fac) and (self.cmb_trat_nature.currentIndex() == 1)
+                    u_uni = self.cmb_dose_unit.currentText().strip() if is_q_uni else ""
+                    dv_uni = fm.get("Dose_Val")
+                    if is_q_uni and dv_uni is None:
+                        dv_uni, _ = extract_numeric_dose(fm["Tratamento"])
                     vals = {
                         "Plot_ID": int(fm["Plot_ID"]),
                         "Linha": int(fm["Linha"]),
@@ -728,12 +1145,31 @@ class PlotLayoutEditorDialog(QDialog):
                         "Bloco": str(fm["Bloco"]),
                         "Tratamento": str(fm["Tratamento"]),
                         "Trat_Cod": str(fm["Trat_Cod"] or fm["Tratamento"]),
+                        "Trat_Tipo": "Quantitativo" if is_q_uni else "Qualitativo",
+                        "Dose_Val": (float(dv_uni) if (is_q_uni and dv_uni is not None) else None),
+                        "Dose_Unid": u_uni if is_q_uni else "",
                         "Codigo": cod,
                         "Area_ha": float(fm["Area_ha"]),
                     }
                     if use_fac:
+                        q_fa = (self.cmb_fa_nature.currentIndex() == 1)
+                        q_fb = (self.cmb_fb_nature.currentIndex() == 1)
+                        ua = self.cmb_fa_unit.currentText().strip() if q_fa else ""
+                        ub = self.cmb_fb_unit.currentText().strip() if q_fb else ""
+                        dva = fm.get("FatorA_Val")
+                        if q_fa and dva is None:
+                            dva, _ = extract_numeric_dose(fm["Fator_A"])
+                        dvb = fm.get("FatorB_Val")
+                        if q_fb and dvb is None:
+                            dvb, _ = extract_numeric_dose(fm["Fator_B"])
                         vals["Fator_A"] = str(fm["Fator_A"])
                         vals["Fator_B"] = str(fm["Fator_B"])
+                        vals["FatorA_Tipo"] = "Quantitativo" if q_fa else "Qualitativo"
+                        vals["FatorA_Val"] = float(dva) if (q_fa and dva is not None) else None
+                        vals["FatorA_Unid"] = ua if q_fa else ""
+                        vals["FatorB_Tipo"] = "Quantitativo" if q_fb else "Qualitativo"
+                        vals["FatorB_Val"] = float(dvb) if (q_fb and dvb is not None) else None
+                        vals["FatorB_Unid"] = ub if q_fb else ""
                     lbl_top = str(fm["Tratamento"])
 
                 for k_name, v_val in vals.items():

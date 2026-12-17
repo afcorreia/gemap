@@ -16,6 +16,7 @@ from .qt_compat import (
     PRINTER_PDF_FORMAT,
     print_document,
 )
+from .locale_br import localize_decimal_text
 from .report_bundle import load_persisted_study_metadata, save_persisted_study_metadata
 from .version import INSTITUTION_SHORT, PLUGIN_TITLE
 
@@ -168,21 +169,22 @@ def export_html_to_pdf(html_body, pdf_path):
         pass
 
     doc = QTextDocument()
-    doc.setHtml(html_body)
+    doc.setHtml(localize_decimal_text(html_body or ""))
     print_document(doc, printer)
     return os.path.exists(pdf_path)
 
 
 def build_metadata_html_block(meta):
-    pesq_raw = meta.get("pesquisa", "")
-    pesq_html = "<br>".join(_esc(ln) for ln in pesq_raw.splitlines())
+    meta = meta or {}
+    pesq_raw = str(meta.get("pesquisa", "") or "")
+    pesq_html = "<br>".join(localize_decimal_text(_esc(ln)) for ln in pesq_raw.splitlines())
     rows_cfg = [
-        ("Projeto", _esc(meta.get("projeto", ""))),
-        ("Local", _esc(meta.get("local", ""))),
-        ("Terreno / Solo", _esc(meta.get("terreno", ""))),
-        ("Cultivo", _esc(meta.get("cultivo", ""))),
-        ("Responsável Técnico", _esc(meta.get("responsavel", ""))),
-        ("Instituição de Pesquisa", _esc(meta.get("instituicao", ""))),
+        ("Projeto", localize_decimal_text(_esc(str(meta.get("projeto", "") or "")))),
+        ("Local", localize_decimal_text(_esc(str(meta.get("local", "") or "")))),
+        ("Terreno / Solo", localize_decimal_text(_esc(str(meta.get("terreno", "") or "")))),
+        ("Cultivo", localize_decimal_text(_esc(str(meta.get("cultivo", "") or "")))),
+        ("Responsável Técnico", localize_decimal_text(_esc(str(meta.get("responsavel", "") or "")))),
+        ("Instituição de Pesquisa", localize_decimal_text(_esc(str(meta.get("instituicao", "") or "")))),
         ("Pesquisa / Observações", pesq_html),
     ]
     rows_html = []

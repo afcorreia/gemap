@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import math
 import random
+import re
 import processing
 from qgis.core import (
     Qgis,
@@ -40,6 +41,344 @@ from .qt_compat import (
 AREA_MODE_EXPERIMENTO = 0
 AREA_MODE_TALHAO = 1
 
+DOSE_UNIT_PRESETS = [
+    "",
+    "kg/ha",
+    "L/ha",
+    "t/ha",
+    "g/L",
+    "mL/ha",
+    "mL/L",
+    "g/planta",
+    "mg/L",
+    "dias",
+    "horas",
+    "DAS",
+    "DAE",
+    "DAP",
+    "mm",
+    "%",
+    "plantas/m",
+    "sementes/m",
+]
+
+_DOSE_EXTRACT_RE = re.compile(
+    r"^\s*(?:dose\s*[:=]?\s*)?([-+\u2212]?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?)\s*(.*)$",
+    re.IGNORECASE,
+)
+_DOSE_REJECT_UNIT_RE = re.compile(r"^([/:\._-]\s*\d|[xX×]\s*\d)")
+
+
+def parse_dose_values(raw_str):
+    """Interpreta lista de doses quantitativas a partir de texto livre (aceita ';', ',' ou espacos e virgula pt-BR).
+
+    Exemplos:
+      '0; 2,5; 5; 7,5'      -> [0.0, 2.5, 5.0, 7.5]
+      '0, 50, 100, 150'     -> [0.0, 50.0, 100.0, 150.0]
+      '0 2,5 5 7,5'         -> [0.0, 2.5, 5.0, 7.5]
+      '0,50,100,150'        -> [0.0, 50.0, 100.0, 150.0]
+    """
+    if raw_str is None:
+        return []
+    if isinstance(raw_str, (list, tuple)):
+        vals = []
+        for item in raw_str:
+            v, _u = extract_numeric_dose(item)
+            if v is not None and math.isfinite(v):
+                vals.append(float(v))
+        return vals
+
+    s = str(raw_str).strip()
+    if not s:
+        return []
+
+    if any(sep in s for sep in (";", "\n", "\t", "|")):
+        raw_tokens = re.split(r"[;\n\t|]+", s)
+        tokens = []
+        for tok in raw_tokens:
+            tok = tok.strip()
+            if not tok:
+                continue
+            # Se o usuario digitou '0 50' dentro de um segmento, divide quando ambos sao numericos
+            if " " in tok and re.fullmatch(r"[-+\u2212\d.,eE\s]+", tok):
+                tokens.extend(t for t in tok.split() if t)
+            else:
+                tokens.append(tok)
+        decimal_comma = True
+    elif "," in s:
+        has_space = bool(re.search(r"\s", s))
+        comma_followed_by_space = bool(re.search(r",\s+", s))
+        if has_space and not comma_followed_by_space and re.search(r"\d,\d", s):
+            # Ex.: '0 2,5 5 7,5' -> espaco e separador, virgula e decimal pt-BR
+            tokens = [t for t in s.split() if t]
+            decimal_comma = True
+        elif not has_space and s.count(",") == 1 and re.search(r"^\s*[-+\u2212]?\d+,\d+\s*$", s):
+            # Ex.: '2,5' (valor unico com virgula decimal)
+            tokens = [s]
+            decimal_comma = True
+        else:
+            # Ex.: '0, 50, 100, 150' ou '0,50,100' ou '0, 2.5, 5.0'
+            tokens = [t.strip() for t in s.split(",") if t.strip()]
+            decimal_comma = False
+    else:
+        tokens = [t for t in s.split() if t]
+        decimal_comma = False
+
+    out = []
+    for tok in tokens:
+        t_norm = tok.replace("\u2212", "-").strip()
+        if decimal_comma:
+            t_norm = t_norm.replace(",", ".")
+        m = re.match(r"^([-+]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", t_norm)
+        if not m:
+            continue
+        try:
+            fv = float(m.group(1))
+            if math.isfinite(fv):
+                out.append(fv)
+        except Exception:
+            continue
+    return out
+
+
+def format_dose_label(val, unit=""):
+    """Formata rotulo limpo de dose para atributo vetorial (ex.: '0 kg/ha', '2.5 L/ha', '50')."""
+    if val is None:
+        return ""
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return str(val).strip()
+    if not math.isfinite(fv):
+        return ""
+    if abs(fv - round(fv)) < 1e-9:
+        num_s = str(int(round(fv)))
+    else:
+        num_s = f"{fv:.6f}".rstrip("0").rstrip(".")
+    if num_s == "-0":
+        num_s = "0"
+    u = str(unit or "").strip()
+    if not u:
+        return num_s
+    if u == "%":
+        return f"{num_s}%"
+    return f"{num_s} {u}"
+
+
+def extract_numeric_dose(raw_text):
+    """Extrai (valor_float | None, unidade_str) de texto de tratamento ou dose (inclui camadas legadas).
+
+    Nao confunde codigos qualitativos como 'T1', 'T01', 'A1', 'Testemunha' nem datas '10/11/2026'.
+    """
+    if raw_text is None or isinstance(raw_text, bool):
+        return None, ""
+    if isinstance(raw_text, (int, float)):
+        fv = float(raw_text)
+        return (fv, "") if math.isfinite(fv) else (None, "")
+
+    s = str(raw_text).strip()
+    if not s or s.upper() == "NULL":
+        return None, ""
+
+    m = _DOSE_EXTRACT_RE.match(s)
+    if not m:
+        return None, ""
+    num_raw = m.group(1).replace("\u2212", "-").replace(",", ".")
+    unit_raw = str(m.group(2) or "").strip()
+    if unit_raw and _DOSE_REJECT_UNIT_RE.match(unit_raw):
+        return None, ""
+    # Evita confundir codigos tipo '100_A' ou '1-B' com doses
+    if unit_raw and unit_raw[0] in ("_",):
+        return None, ""
+    try:
+        fv = float(num_raw)
+        if not math.isfinite(fv):
+            return None, ""
+    except (TypeError, ValueError):
+        return None, ""
+    return fv, unit_raw
+
+
+def _inspect_axis_nature(feats, fset, label_col, tipo_col, val_col, unit_col):
+    """Inspeciona um eixo experimental (Tratamento, Fator_A ou Fator_B) para detectar natureza e doses."""
+    has_label = bool(label_col and label_col in fset)
+    has_tipo = bool(tipo_col and tipo_col in fset)
+    has_val = bool(val_col and val_col in fset)
+    has_unit = bool(unit_col and unit_col in fset)
+    has_explicit_cols = has_tipo or has_val
+
+    tipo_vals = []
+    unit_counts = {}
+    dose_map = {}
+    distinct_labels = []
+    seen_labels = set()
+    explicit_val_missing = False
+
+    def _clean_str(v):
+        if v is None:
+            return ""
+        s = str(v).strip()
+        return "" if s.upper() == "NULL" else s
+
+    for ft in feats:
+        lbl = _clean_str(ft[label_col]) if has_label else ""
+        if has_tipo:
+            tv = _clean_str(ft[tipo_col])
+            if tv:
+                tipo_vals.append(tv)
+        if has_unit:
+            uv = _clean_str(ft[unit_col])
+            if uv:
+                unit_counts[uv] = unit_counts.get(uv, 0) + 1
+
+        ev = None
+        if has_val:
+            raw_v = ft[val_col]
+            if raw_v is not None and str(raw_v).strip().upper() not in ("", "NULL"):
+                try:
+                    fv = float(str(raw_v).replace(",", "."))
+                    if math.isfinite(fv):
+                        ev = fv
+                except (TypeError, ValueError):
+                    ev = None
+
+        if lbl:
+            if lbl not in seen_labels:
+                seen_labels.add(lbl)
+                distinct_labels.append(lbl)
+            if ev is not None:
+                dose_map[lbl] = ev
+            elif has_val:
+                explicit_val_missing = True
+        elif ev is not None:
+            key = format_dose_label(ev, "")
+            if key not in seen_labels:
+                seen_labels.add(key)
+                distinct_labels.append(key)
+            dose_map[key] = ev
+
+    def _top_unit(counts):
+        if not counts:
+            return ""
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+
+    explicit_quant = any(t.lower().startswith("quant") for t in tipo_vals)
+    explicit_quali = bool(tipo_vals) and all(t.lower().startswith("quali") for t in tipo_vals)
+
+    inferred = False
+    nature = "Qualitativo"
+    unit_out = _top_unit(unit_counts)
+
+    if explicit_quant:
+        nature = "Quantitativo"
+        # Completa dose_map a partir dos rotulos caso alguma feicao nao tenha Dose_Val preenchido
+        inferred_units = dict(unit_counts)
+        for lbl in distinct_labels:
+            if lbl not in dose_map:
+                dv, du = extract_numeric_dose(lbl)
+                if dv is not None:
+                    dose_map[lbl] = dv
+                if du:
+                    inferred_units[du] = inferred_units.get(du, 0) + 1
+        if not unit_out:
+            unit_out = _top_unit(inferred_units)
+    elif has_val and dose_map and not explicit_quali and not explicit_val_missing:
+        nature = "Quantitativo"
+    elif not explicit_quali and distinct_labels:
+        # Inferencia automatica em camadas legadas sem Trat_Tipo/Dose_Val:
+        # somente quantitativo se TODOS os niveis distintos forem numericos e houver >= 2 doses distintas
+        parsed_map = {}
+        inferred_units = {}
+        all_ok = True
+        for lbl in distinct_labels:
+            dv, du = extract_numeric_dose(lbl)
+            if dv is None:
+                all_ok = False
+                break
+            parsed_map[lbl] = dv
+            if du:
+                inferred_units[du] = inferred_units.get(du, 0) + 1
+        uniq_doses = sorted({round(v, 9) for v in parsed_map.values()})
+        if all_ok and len(uniq_doses) >= 2:
+            nature = "Quantitativo"
+            inferred = True
+            dose_map = parsed_map
+            if not unit_out:
+                unit_out = _top_unit(inferred_units)
+
+    if nature != "Quantitativo":
+        dose_map = {}
+        doses_sorted = []
+    else:
+        doses_sorted = sorted({float(v) for v in dose_map.values()})
+
+    return {
+        "nature": nature,
+        "unit": unit_out if nature == "Quantitativo" else "",
+        "dose_map": dose_map,
+        "doses": doses_sorted,
+        "has_explicit_cols": has_explicit_cols,
+        "inferred": inferred,
+    }
+
+
+def infer_treatment_nature_from_layer(vlayer, col_trat="Tratamento", col_fa="Fator_A", col_fb="Fator_B"):
+    """Detecta natureza (Qualitativo vs Quantitativo), doses e unidades a partir da camada vetorial.
+
+    Suporta colunas explicitas v0.50 (Trat_Tipo/Dose_Val/Dose_Unid, FatorA_*/FatorB_*) e
+    inferencia retrocompativel em camadas legadas quando todos os tratamentos forem numericos.
+    """
+    empty = {
+        "treatment_nature": "Qualitativo",
+        "dose_unit": "",
+        "dose_map": {},
+        "doses": [],
+        "has_explicit_cols": False,
+        "inferred_from_labels": False,
+        "factor_a_nature": "Qualitativo",
+        "factor_a_unit": "",
+        "factor_a_doses": {},
+        "factor_a_dose_list": [],
+        "factor_b_nature": "Qualitativo",
+        "factor_b_unit": "",
+        "factor_b_doses": {},
+        "factor_b_dose_list": [],
+    }
+    if not vlayer or not hasattr(vlayer, "isValid") or not vlayer.isValid():
+        return empty
+    try:
+        fset = set(vlayer.fields().names())
+        feats = list(vlayer.getFeatures())
+    except Exception:
+        return empty
+
+    t_col = str(col_trat or "Tratamento").strip()
+    if t_col not in fset and "Tratamento" in fset:
+        t_col = "Tratamento"
+    fa_col = str(col_fa or "Fator_A").strip()
+    fb_col = str(col_fb or "Fator_B").strip()
+
+    trt_info = _inspect_axis_nature(feats, fset, t_col, "Trat_Tipo", "Dose_Val", "Dose_Unid")
+    fa_info = _inspect_axis_nature(feats, fset, fa_col, "FatorA_Tipo", "FatorA_Val", "FatorA_Unid")
+    fb_info = _inspect_axis_nature(feats, fset, fb_col, "FatorB_Tipo", "FatorB_Val", "FatorB_Unid")
+
+    return {
+        "treatment_nature": trt_info["nature"],
+        "dose_unit": trt_info["unit"],
+        "dose_map": trt_info["dose_map"],
+        "doses": trt_info["doses"],
+        "has_explicit_cols": trt_info["has_explicit_cols"],
+        "inferred_from_labels": trt_info["inferred"],
+        "factor_a_nature": fa_info["nature"],
+        "factor_a_unit": fa_info["unit"],
+        "factor_a_doses": fa_info["dose_map"],
+        "factor_a_dose_list": fa_info["doses"],
+        "factor_b_nature": fb_info["nature"],
+        "factor_b_unit": fb_info["unit"],
+        "factor_b_doses": fb_info["dose_map"],
+        "factor_b_dose_list": fb_info["doses"],
+    }
+
 _CATEGORICAL_PALETTE = [
     "#373A68", "#157006", "#B0284B", "#0277BD", "#EF6C00",
     "#6A1B9A", "#00695C", "#C62828", "#2E7D32", "#4527A0",
@@ -78,20 +417,23 @@ def compute_feature_area_ha(geom, crs=None, project=None):
 
 
 def infer_vector_area_mode(vlayer):
-    """Infere o modo da camada ('TALHAO' vs 'EXPERIMENTO') a partir do esquema real de campos."""
+    """Infere o modo da camada ('TALHAO' vs 'EXPERIMENTO') a partir do esquema real de campos.
+    Adota 'TALHAO' como padrão quando não há colunas experimentais explícitas."""
     if not vlayer or not hasattr(vlayer, "fields"):
-        return "EXPERIMENTO"
-    fnames = set(vlayer.fields().names())
-    if "Talhao" in fnames and "Tratamento" not in fnames:
         return "TALHAO"
+    fnames = set(vlayer.fields().names())
+    exp_cols = ("Tratamento", "Trat_Cod", "Fator_A", "Fator_B")
     try:
         prop = str(vlayer.customProperty("gemap_area_mode", "") or "").upper()
-        if prop in ("TALHAO", "EXPERIMENTO"):
-            if prop == "TALHAO" and "Tratamento" not in fnames:
-                return "TALHAO"
+        if prop == "TALHAO" and not any(c in fnames for c in exp_cols):
+            return "TALHAO"
+        if prop == "EXPERIMENTO" and any(c in fnames for c in exp_cols + ("Bloco",)):
+            return "EXPERIMENTO"
     except Exception:
         pass
-    return "EXPERIMENTO"
+    if any(c in fnames for c in exp_cols):
+        return "EXPERIMENTO"
+    return "TALHAO"
 
 
 def ensure_matching_crs(vlayer, target_crs, context, feedback):
@@ -257,14 +599,16 @@ def build_compact_plot_label_expression(vlayer, metric_name=None, label_context=
     scope = str(ctx.get("scope") or "").upper()
     params = ctx.get("processing_params") if isinstance(ctx.get("processing_params"), dict) else {}
 
-    is_talhao = (scope == "TALHOES") or (
-        scope not in ("EXPERIMENTAL",) and infer_vector_area_mode(vlayer) == "TALHAO"
+    is_talhao = (
+        (scope == "TALHOES")
+        or (scope == "SERIE_TEMPORAL" and not params.get("treat_col"))
+        or (scope not in ("EXPERIMENTAL",) and infer_vector_area_mode(vlayer) == "TALHAO")
     )
 
     id_expr = None
     if is_talhao:
         id_col = None
-        req_fc = str(params.get("field_id_col") or "").strip()
+        req_fc = str(params.get("field_id_col") or params.get("id_col") or "").strip()
         if req_fc and req_fc in fset:
             id_col = req_fc
         else:
@@ -273,7 +617,8 @@ def build_compact_plot_label_expression(vlayer, metric_name=None, label_context=
                     id_col = cand
                     break
         if id_col:
-            id_expr = _prefixed_id_expr(id_col, digit_prefix=None)
+            tal_pref = "Talhão " if id_col in ("id", "ID", "Plot_ID") else None
+            id_expr = _prefixed_id_expr(id_col, digit_prefix=tal_pref)
     else:
         design_code = params.get("design_code")
         fa_col = str(params.get("factor_a_field") or "Fator_A").strip()
@@ -302,7 +647,15 @@ def build_compact_plot_label_expression(vlayer, metric_name=None, label_context=
 
         t_fallback_expr = None
         if t_col:
-            t_pref = "T" if t_col in (req_tf, "Tratamento", "Trat_Cod") else None
+            # Evita prefixar "T" quando o tratamento ja e uma dose quantitativa (ex.: "100" ou "100 kg/ha")
+            is_quant_trt = str(params.get("treatment_nature") or "").strip().lower().startswith("quant")
+            if not is_quant_trt:
+                try:
+                    t_info = infer_treatment_nature_from_layer(vlayer, col_trat=t_col)
+                    is_quant_trt = t_info.get("treatment_nature") == "Quantitativo"
+                except Exception:
+                    is_quant_trt = False
+            t_pref = None if is_quant_trt else ("T" if t_col in (req_tf, "Tratamento", "Trat_Cod") else None)
             t_fallback_expr = _prefixed_id_expr(t_col, digit_prefix=t_pref)
 
         if use_factors:
@@ -846,8 +1199,12 @@ def bilerp_pt(p1, p2, p3, p4, u, v):
     return QgsPointXY((1.0 - v) * top_x + v * bot_x, (1.0 - v) * top_y + v * bot_y)
 
 
-def build_design_fields(area_mode=AREA_MODE_EXPERIMENTO, include_factors=False):
-    """Constrói QgsFields para Modo EXPERIMENTO (0) ou Modo TALHAO (1 — sem Bloco/Tratamento)."""
+def build_design_fields(area_mode=AREA_MODE_TALHAO, include_factors=False, trat_nature="Qualitativo"):
+    """Constrói QgsFields para Modo TALHAO (1 — padrão, sem Bloco/Tratamento) ou Modo EXPERIMENTO (0).
+
+    Em Modo EXPERIMENTO (v0.50+), inclui colunas retrocompativeis de natureza/dose
+    (Trat_Tipo, Dose_Val, Dose_Unid e, com include_factors=True, FatorA/B_Tipo/Val/Unid).
+    """
     flds = QgsFields()
     if int(area_mode) == AREA_MODE_TALHAO:
         spec = [
@@ -867,11 +1224,23 @@ def build_design_fields(area_mode=AREA_MODE_EXPERIMENTO, include_factors=False):
             ("Bloco", "string"),
             ("Tratamento", "string"),
             ("Trat_Cod", "string"),
+            ("Trat_Tipo", "string"),
+            ("Dose_Val", "double"),
+            ("Dose_Unid", "string"),
             ("Codigo", "string"),
             ("Area_ha", "double"),
         ]
         if include_factors:
-            spec.extend([("Fator_A", "string"), ("Fator_B", "string")])
+            spec.extend([
+                ("Fator_A", "string"),
+                ("Fator_B", "string"),
+                ("FatorA_Tipo", "string"),
+                ("FatorA_Val", "double"),
+                ("FatorA_Unid", "string"),
+                ("FatorB_Tipo", "string"),
+                ("FatorB_Val", "double"),
+                ("FatorB_Unid", "string"),
+            ])
 
     for n, k in spec:
         flds.append(make_qgs_field(n, k))
@@ -910,7 +1279,8 @@ def assign_block_treat(pid, r_idx, c_idx, nr, nc, n_treats, rand_mode, rng_cache
 
 def generate_bilinear_grid(
     p1, p2, p3, p4, nr, nc, bx, by, serp, n_treats, rand_mode, flds, sink,
-    area_mode=AREA_MODE_EXPERIMENTO, seed=None, crs=None, include_factors=False,
+    area_mode=AREA_MODE_TALHAO, seed=None, crs=None, include_factors=False,
+    trat_nature="Qualitativo", dose_values=None, dose_unit="",
 ):
     w_top = math.hypot(p2.x() - p1.x(), p2.y() - p1.y())
     w_bot = math.hypot(p3.x() - p4.x(), p3.y() - p4.y())
@@ -925,6 +1295,11 @@ def generate_bilinear_grid(
     rng_cache = {}
     rng = random.Random(int(seed)) if (seed is not None and int(seed) > 0) else random.Random()
     fnames = flds.names()
+
+    is_quant = str(trat_nature or "").strip().lower().startswith("quant")
+    parsed_doses = parse_dose_values(dose_values) if dose_values is not None else []
+    clean_unit = str(dose_unit or "").strip() if is_quant else ""
+    eff_n_treats = len(parsed_doses) if (is_quant and parsed_doses) else max(1, int(n_treats))
 
     for r in range(nr):
         v0 = (r / float(nr)) + dv_buf
@@ -959,20 +1334,45 @@ def generate_bilinear_grid(
                     "Codigo": cod,
                 }
             else:
-                blk, trt, cod = assign_block_treat(
-                    pid, r + 1, c + 1, nr, nc, n_treats, rand_mode, rng_cache, rng=rng
+                blk, trt_cod, cod = assign_block_treat(
+                    pid, r + 1, c + 1, nr, nc, eff_n_treats, rand_mode, rng_cache, rng=rng
                 )
+                if is_quant and parsed_doses:
+                    try:
+                        t_idx = max(0, int(re.sub(r"\D+", "", trt_cod) or "1") - 1)
+                    except Exception:
+                        t_idx = (pid - 1) % len(parsed_doses)
+                    dose_v = float(parsed_doses[t_idx % len(parsed_doses)])
+                    trt_display = format_dose_label(dose_v, clean_unit)
+                    t_tipo = "Quantitativo"
+                    d_val = dose_v
+                    d_unid = clean_unit
+                else:
+                    trt_display = trt_cod
+                    t_tipo = "Qualitativo"
+                    d_val = None
+                    d_unid = ""
+
                 vals_map = {
                     "Plot_ID": pid,
                     "Linha": r + 1,
                     "Coluna": c + 1,
                     "Bloco": blk,
-                    "Tratamento": trt,
-                    "Trat_Cod": trt,
+                    "Tratamento": trt_display,
+                    "Trat_Cod": trt_cod,
+                    "Trat_Tipo": t_tipo,
+                    "Dose_Val": d_val,
+                    "Dose_Unid": d_unid,
                     "Codigo": cod,
                     "Area_ha": area_ha,
                     "Fator_A": "",
                     "Fator_B": "",
+                    "FatorA_Tipo": "",
+                    "FatorA_Val": None,
+                    "FatorA_Unid": "",
+                    "FatorB_Tipo": "",
+                    "FatorB_Val": None,
+                    "FatorB_Unid": "",
                 }
             ft.setAttributes([vals_map.get(fn) for fn in fnames])
             sink.addFeature(ft)
