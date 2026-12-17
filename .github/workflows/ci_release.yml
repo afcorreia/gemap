@@ -20,9 +20,11 @@ jobs:
       - name: Instalar GDAL, Python e dependências científicas
         run: |
           sudo apt-get update
-          sudo apt-get install -y gdal-bin python3-gdal python3-numpy python3-scipy python3-pytest
+          sudo apt-get install -y gdal-bin python3-gdal python3-numpy python3-scipy python3-matplotlib python3-pytest
 
       - name: Executar suíte automatizada pytest
+        env:
+          MPLCONFIGDIR: /tmp/mpl_ci
         run: |
           pytest -v tests/test_gemap_sr1.py
 

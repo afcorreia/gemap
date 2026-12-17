@@ -3027,10 +3027,17 @@ def test_v050_regression_charts_and_xlsx_r_exporters(tmp_path):
         treatment_nature="Quantitativo", dose_map=dmap, dose_unit="kg/ha",
     )
 
+    try:
+        import matplotlib  # noqa: F401
+        has_mpl = True
+    except Exception:
+        has_mpl = False
+
     # 1. Gráfico 300 DPI unifatorial
     p_reg = render_polynomial_regression_chart(res, str(tmp_path / "reg_unif.png"), img_date="261026")
-    p_reg_path = p_reg["path"] if isinstance(p_reg, dict) else p_reg
-    assert p_reg_path and os.path.isfile(p_reg_path) and os.path.getsize(p_reg_path) > 5000
+    if has_mpl:
+        p_reg_path = p_reg["path"] if isinstance(p_reg, dict) else p_reg
+        assert p_reg_path and os.path.isfile(p_reg_path) and os.path.getsize(p_reg_path) > 5000
 
     # 2. Gráfico 300 DPI fatorial
     recs_f = []
@@ -3045,8 +3052,9 @@ def test_v050_regression_charts_and_xlsx_r_exporters(tmp_path):
         factor_b_doses={k: dmap[k] for k in list(dmap)[:4]}, factor_b_unit="kg/ha",
     )
     p_f = render_factorial_regression_chart(res_f, str(tmp_path / "reg_fat.png"), img_date="261026")
-    p_f_path = p_f["path"] if isinstance(p_f, dict) else p_f
-    assert p_f_path and os.path.isfile(p_f_path) and os.path.getsize(p_f_path) > 5000
+    if has_mpl:
+        p_f_path = p_f["path"] if isinstance(p_f, dict) else p_f
+        assert p_f_path and os.path.isfile(p_f_path) and os.path.getsize(p_f_path) > 5000
 
     # 3. XLSX com abas de regressão em ponto decimal
     sheets = build_regression_xlsx_sheets([res, res_f])
